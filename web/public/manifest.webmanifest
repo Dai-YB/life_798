@@ -1,0 +1,9 @@
+{
+  "name": "生活 798 取水中心",
+  "short_name": "取水中心",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1218",
+  "theme_color": "#0b1218",
+  "icons": [{ "src": "/water.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

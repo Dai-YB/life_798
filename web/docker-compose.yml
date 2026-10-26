@@ -1,0 +1,45 @@
+services:
+  life798:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: life798-web:latest
+    container_name: life798-web
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3103}:3103"
+    environment:
+      NODE_ENV: production
+      PORT: 3103
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+      ACCESS_CODE: ${ACCESS_CODE:-life798}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:?请在 .env 中设置 ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 .env 中设置 ADMIN_PASSWORD}
+      MASTER_KEY: ${MASTER_KEY:?请在 .env 中设置 MASTER_KEY}
+      DATABASE_PATH: /app/data/life798.db
+      DEMO_MODE: ${DEMO_MODE:-false}
+      TASK_CRON: ${TASK_CRON:-15 9 * * *}
+      API_GATEWAY: ${API_GATEWAY:-}
+      API_CID: ${API_CID:-}
+      APP_SIGN_SALT: ${APP_SIGN_SALT:-}
+      MINI_SIGN_SALT: ${MINI_SIGN_SALT:-}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      TZ: Asia/Shanghai
+    volumes:
+      - life798-data:/app/data
+    mem_limit: 1536m
+    cpus: 1.75
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  life798-data:
