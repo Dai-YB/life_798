@@ -58,7 +58,9 @@ cp secrets.properties.example secrets.properties
 # 然后编辑 secrets.properties 填入实际配置
 ```
 
-配置项为 `API_GATEWAY`、`SIGN_SALT`、`APP_SIGN_SALT`、`MINI_SIGN_SALT` 与 `API_CID`。App 与支付宝小程序使用各自的积分签名盐值，不可混用。示例值仅用于离线构建和测试，不可用于实际服务请求。
+当前公开客户端使用的网关为 `https://i.ilife798.com/api/v1`。登录成功后服务端返回账号自己的 `token`、`uid` 等会话数据，但不会下发网关、签名配置或客户端标识。Web 后台可优先使用一个 `SIGN_SALT` 完成积分任务签名；`APP_SIGN_SALT`、`MINI_SIGN_SALT` 仅保留为旧协议兼容项，`API_CID` 也只在特定积分登录通道需要。上述值全部由服务器环境注入，不会发送给浏览器。
+
+基本短信登录、设备列表和取水不依赖积分签名配置；自动积分任务的 `score-send` 上报仍需要有效签名。App 与支付宝小程序的旧协议盐值不可混用，仓库中的示例值不能用于真实服务请求。
 
 > **说明**：未配置 `secrets.properties` 时项目仍可正常编译，但构建出的 APK 因缺少必要参数无法连接服务端。
 

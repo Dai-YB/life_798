@@ -36,7 +36,8 @@ function missionList(data: any, platform: '积分端' | '用水端') {
   return (data?.missions || []).flatMap((mission: any) => {
     const refId = String(mission.refId || '')
     const name = String(mission.name || mission.title || '积分任务')
-    const limit = Math.max(0, Number(mission.limit || 0) - (done.get(refId) || 0))
+    const completed = Math.max(done.get(refId) || 0, Number(data?.__todayDone?.[refId] || 0))
+    const limit = Math.max(0, Number(mission.limit || 0) - completed)
     if (!refId || Number(mission.score) <= 0 || limit <= 0 || /免费权益|借贷|贷款/.test(name)) return []
     return Array.from({ length: Math.min(limit, 10) }, (_, index) => ({ refId, name, score: Number(mission.score), platform, index: index + 1, total: limit }))
   })
@@ -63,12 +64,15 @@ export async function runTasks(accountId: number, source: 'manual' | 'schedule' 
       try { const rsp = await upstream.taskData(account, true); if (rsp?.code === 0) platforms.push({ useApp: true, label: '用水端', data: rsp.data }) } catch (e) { logs.push(`用水端：${String((e as Error).message)}`) }
     }
     if (!platforms.length) throw new Error('两个登录端都无法读取任务，请重新验证')
-    const before = Math.max(...platforms.map(p => Number(p.data?.accScoreRsp?.totalScore || 0)), row.available_score)
+    const before = Math.max(...platforms.map(p => Number(
+      p.data?.accScoreRsp?.validScore ?? p.data?.accScoreRsp?.score ?? p.data?.accScoreRsp?.totalScore ?? 0
+    )), row.available_score)
     const primary = platforms[0]
     const daily = primary.data?.dailyRSP
     const weekday = ((new Date().getDay() + 6) % 7) + 1
     const signedMask = Number(primary.data?.accScoreRsp?.daily?.week || 0)
-    if (daily?.adId && (signedMask & (1 << (weekday - 1))) === 0 && row.last_sign_date !== today()) {
+    const signedToday = Number(primary.data?.__todayDone?.[String(daily?.adId || '')] || 0) > 0
+    if (daily?.adId && !signedToday && (signedMask & (1 << (weekday - 1))) === 0 && row.last_sign_date !== today()) {
       update(10, '正在签到', gained)
       const planned = dailyReward(primary.data, signedMask, weekday)
       const rsp = await sendWithSingleRateLimitRetry(

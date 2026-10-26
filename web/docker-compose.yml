@@ -22,8 +22,10 @@ services:
       TASK_CRON: ${TASK_CRON:-15 9 * * *}
       API_GATEWAY: ${API_GATEWAY:-}
       API_CID: ${API_CID:-}
+      SIGN_SALT: ${SIGN_SALT:-}
       APP_SIGN_SALT: ${APP_SIGN_SALT:-}
       MINI_SIGN_SALT: ${MINI_SIGN_SALT:-}
+      UPSTREAM_LOGIN_MODE: ${UPSTREAM_LOGIN_MODE:-modern}
       TRUST_PROXY: ${TRUST_PROXY:-1}
       TZ: Asia/Shanghai
     volumes:

@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import { accountSecret, allAccounts, db, getAccountById, getAccountByPhone, publicAccount, upsertAccount } from './db.js'
 import { newToken, safeEqual } from './crypto.js'
-import { collectDevices, normalizeDeviceId, upstream } from './upstream.js'
+import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, upstream } from './upstream.js'
 import { activeTaskIds, runTasks, startScheduler } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, recordLoginFailure, rejectIfCoolingDown } from './security.js'
 
@@ -110,9 +110,18 @@ app.get('/api/dashboard', user, asyncRoute((req, res) => {
   return res.json({ account: publicAccount(account), devices, usage: { today: totals(day), month: totals(month), year: totals(year) }, running, task: task ? { ...task, log: JSON.parse(task.log || '[]') } : null, demo: upstream.demo })
 }))
 
-app.post('/api/devices', user, asyncRoute((req, res) => {
+app.post('/api/devices', user, asyncRoute(async (req, res) => {
   const body = z.object({ raw: z.string().min(1), alias: z.string().max(40).optional() }).parse(req.body)
-  const id = normalizeDeviceId(body.raw), accountId = req.auth!.accountId!, now = Date.now()
+  const account = accountFor(req), candidate = normalizeDeviceId(body.raw)
+  let id = candidate
+  if (!upstream.demo && account.appToken) {
+    try {
+      const resolved = await upstream.resolveQrDevice(account, candidate)
+      const upstreamId = resolved?.data?.dev?.id
+      if (resolved?.code === 0 && upstreamId) id = normalizeDeviceId(String(upstreamId))
+    } catch { /* 手动设备编号并不一定是二维码引用，解析失败时直接保存原编号。 */ }
+  }
+  const accountId = account.id, now = Date.now()
   const count = Number((db.prepare('SELECT COUNT(*) n FROM devices WHERE account_id=?').get(accountId) as any).n)
   db.prepare(`INSERT INTO devices(account_id,device_id,alias,is_default,created_at) VALUES(?,?,?,?,?) ON CONFLICT(account_id,device_id) DO UPDATE SET alias=excluded.alias`).run(accountId, id, body.alias || '', count ? 0 : 1, now)
   res.json({ ok: true, deviceId: id })
@@ -147,18 +156,41 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
     return res.status(409).json({ error: '已有正在启动或运行的取水作业' })
   }
   try {
+    const statusResponse = await upstream.deviceStatus(account, deviceId)
+    if (statusResponse?.code === -99) {
+      db.prepare(`UPDATE water_sessions SET status='failed',finished_at=? WHERE id=?`).run(Date.now(), sessionId)
+      return res.status(409).json({ error: '用水登录已过期，请联系管理员重新验证' })
+    }
+    const status = parseDeviceStatus(statusResponse)
+    if (status && !status.online) {
+      db.prepare(`UPDATE water_sessions SET status='failed',finished_at=? WHERE id=?`).run(Date.now(), sessionId)
+      return res.status(409).json({ error: '设备当前离线，请稍后重试' })
+    }
+    if (status?.disabled) {
+      db.prepare(`UPDATE water_sessions SET status='failed',finished_at=? WHERE id=?`).run(Date.now(), sessionId)
+      return res.status(409).json({ error: '设备已被禁用，请联系设备管理方' })
+    }
+    if (status && !status.available) {
+      db.prepare(`UPDATE water_sessions SET status='failed',finished_at=? WHERE id=?`).run(Date.now(), sessionId)
+      return res.status(409).json({ error: '设备正在使用中，不能重复启动' })
+    }
     const deduction = await upstream.setUseScore(account, !!account.auto_deduct)
     if (deduction?.code !== 0) {
       db.prepare(`UPDATE water_sessions SET status='failed',finished_at=? WHERE id=?`).run(Date.now(), sessionId)
       return res.status(502).json({ error: deduction?.msg || '积分自动抵扣设置同步失败' })
     }
-    const response = await upstream.startWater(account, deviceId, 91)
+    let paymentType: 91 | 21 = 91
+    let response = await upstream.startWater(account, deviceId, paymentType)
+    if (response?.code !== 0 && response?.code !== -99) {
+      paymentType = 21
+      response = await upstream.startWater(account, deviceId, paymentType)
+    }
     if (response?.code !== 0) {
       db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=?`).run(Date.now(), JSON.stringify({ code: response?.code, message: response?.msg }), sessionId)
       return res.status(502).json({ error: response?.msg || '设备启动失败，请检查账户余额或免密支付状态' })
     }
     db.prepare(`UPDATE water_sessions SET status='running' WHERE id=?`).run(sessionId)
-    return res.json({ ok: true, sessionId, paymentType: 91, message: `设备已启动${account.auto_deduct ? '，积分自动抵扣已开启' : ''}` })
+    return res.json({ ok: true, sessionId, paymentType, message: `设备已启动${account.auto_deduct ? '，积分自动抵扣已开启' : ''}${paymentType === 21 ? '，已切换免密支付' : ''}` })
   } catch (error) {
     db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=?`).run(Date.now(), JSON.stringify({ message: (error as Error).message }), sessionId)
     throw error
@@ -227,9 +259,9 @@ app.post('/api/admin/verify', admin, asyncRoute(async (req, res) => {
   const body = z.object({ phone: phoneSchema, smsCode: z.string().min(4), name: z.string().max(40).optional(), days: z.number().int().min(1).max(3650).default(30), platform: z.enum(['main', 'app']) }).parse(req.body)
   const useApp = body.platform === 'app', response = await upstream.login(body.phone, body.smsCode, useApp)
   if (response?.code !== 0) return res.status(502).json({ error: response?.msg || `${useApp ? '用水端' : '积分端'}登录失败` })
-  const data = response.data || {}, token = String(data.token || data.authorization || ''), prior = getAccountByPhone(body.phone)
+  const data = normalizeLoginResponse(response), token = data.token, prior = getAccountByPhone(body.phone)
   if (!token) return res.status(502).json({ error: '登录成功响应缺少令牌' })
-  const row = upsertAccount({ phone: body.phone, name: body.name || data.name || prior?.name || '', userToken: useApp ? undefined : token, appToken: useApp ? token : undefined, uid: String(data.id || prior?.uid || ''), eid: String(data.eid || prior?.eid || ''), authUntil: Date.now() + body.days * 86400000 })
+  const row = upsertAccount({ phone: body.phone, name: body.name || data.name || prior?.name || '', userToken: useApp ? undefined : token, appToken: useApp ? token : undefined, uid: data.uid || prior?.uid || '', eid: data.eid || prior?.eid || '', authUntil: Date.now() + body.days * 86400000 })
   res.json({ account: publicAccount(row), platform: body.platform })
 }))
 app.post('/api/admin/accounts/:id/tasks', admin, asyncRoute((req, res) => {

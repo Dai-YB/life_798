@@ -18,10 +18,15 @@ docker compose logs -f --tail=100
 
 将 `.env` 中的 `DEMO_MODE` 改为 `false`，并填写：
 
-- `API_GATEWAY`：慧生活 API 网关；
-- `API_CID`：积分端客户端标识；
-- `APP_SIGN_SALT`：App 端积分签名盐值；
-- `MINI_SIGN_SALT`：积分端签名盐值。
+- `API_GATEWAY`：上游 API 基址，当前公开客户端使用 `https://i.ilife798.com/api/v1`；
+- `SIGN_SALT`：积分任务上报需要的服务端签名配置；
+- `API_CID`：可选的积分端客户端标识；设备控制登录与普通取水不使用；
+- `APP_SIGN_SALT`、`MINI_SIGN_SALT`：旧协议兼容项；未填写时统一回退到 `SIGN_SALT`；
+- `UPSTREAM_LOGIN_MODE`：默认 `modern`，仅旧接口明确要求短信登录签名时改为 `legacy`。
+
+浏览器端不需要也不会收到上述参数。网站访问口令只登录本站；每个手机号仍需由管理员完成一次上游图形验证码和短信验证码登录，后台保存上游返回的 `token` 与 `uid` 后，才能代表该账号执行取水和积分任务。`API_GATEWAY`、签名配置和 `API_CID` 都不是手机号登录后下发的账号数据。
+
+当前请求形状按近期多个客户端的共同结果实现：登录成功凭据读取 `data.al.token` / `data.al.uid`；设备列表读取 `data.favos[].id`；启动前查询 `ui/app/dev/status`；启动使用 `ptype=91`，失败且并非登录过期时回退 `ptype=21`；二维码内容先尝试通过 `qr/use` 换取真实设备编号。积分上报签名与登录、取水相互独立，未配置签名时基本取水仍可工作，但自动积分任务不能完成上报。
 
 用户端固定使用根路径 `/`，访问服务器地址不会进入管理后台。管理员必须手动访问 `/life798`，使用独立管理员账号和密码登录，再通过图形验证码与短信验证码完成双端登录。页面不展示管理入口。
 
