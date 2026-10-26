@@ -4,36 +4,77 @@ import type { AccountSecret } from './db.js'
 const gateway = (process.env.API_GATEWAY || '').replace(/\/$/, '')
 const demo = process.env.DEMO_MODE !== 'false' || !gateway || gateway.includes('example.com')
 const md5 = (value: string) => createHash('md5').update(value).digest('hex')
-let appServerTimeOffsetMillis = 0
+const currentVersion = process.env.UPSTREAM_VERSION || '3.1.9'
+const protocol = process.env.UPSTREAM_PROTOCOL === 'legacy-dual' ? 'legacy-dual' : 'latest'
+let serverTimeOffsetMillis = 0
 
-const signSalt = (useApp: boolean) =>
-  (useApp ? process.env.APP_SIGN_SALT : process.env.MINI_SIGN_SALT) || process.env.SIGN_SALT || ''
+// v1.3.10 uses one score signature salt for both tokens. The older Android
+// protocol has two incompatible salts and must be selected explicitly.
+const scoreSignSalt = (useApp: boolean) => protocol === 'latest'
+  ? process.env.SIGN_SALT || ''
+  : useApp ? process.env.APP_SIGN_SALT || '' : process.env.MINI_SIGN_SALT || ''
+const legacyLoginSalt = () => process.env.APP_SIGN_SALT || ''
 
-function sign(adId: string, token: string, uid: string, useApp: boolean) {
-  const salt = signSalt(useApp)
-  if (!salt) throw new Error(`SIGN_SALT 未配置（也可使用兼容项 ${useApp ? 'APP' : 'MINI'}_SIGN_SALT）`)
-  const bucket = 30 * Math.floor((Date.now() + (useApp ? appServerTimeOffsetMillis : 0)) / 30000)
-  return md5(adId + bucket + token.slice(-8) + uid.slice(-8) + salt)
+type ApplicationType = '1,1' | '1,5'
+type RequestOptions = { method?: string; body?: unknown; token?: string; applicationType?: ApplicationType; version?: string }
+
+export type UpstreamProtocol = 'latest' | 'legacy-dual'
+export function buildScoreSendRequest(input: { protocol: UpstreamProtocol; useApp: boolean; adId: string; score: number; signIn: boolean; token: string; uid: string; salt: string; nowMillis: number }) {
+  if (!input.salt) throw new Error('积分签名盐未配置')
+  const bucket = 30 * Math.floor(input.nowMillis / 30000)
+  const signature = md5(input.adId + bucket + input.token.slice(-8) + input.uid.slice(-8) + input.salt)
+  const legacyMini = input.protocol === 'legacy-dual' && !input.useApp
+  const body: Record<string, unknown> = input.signIn
+    ? { [legacyMini ? 'weekDay' : 'weekday']: shanghaiWeekday(input.nowMillis), adId: input.adId }
+    : { adId: input.adId, type: 101 }
+  if (input.protocol === 'legacy-dual' && input.useApp) {
+    body.addScore = input.score
+    body.addScoreType = input.signIn ? 1 : input.adId === '1705776998' ? 2 : 4
+  }
+  return {
+    path: `/acc/score/score-send?sign=${signature}${legacyMini ? '' : '&s=1'}`,
+    body,
+    applicationType: (legacyMini ? '1,5' : '1,1') as ApplicationType,
+    version: legacyMini ? '2.0.178' : '3.1.9'
+  }
 }
 
-async function request(path: string, options: { method?: string; body?: unknown; token?: string; useApp?: boolean; version?: string } = {}) {
+export function buildLoginBody(phone: string, smsCode: string, cid = '') {
+  return { openCode: '', authCode: smsCode, un: phone, cid: cid.trim() }
+}
+
+export function buildWaterStartPath(deviceId: string, paymentType: 91 | 21) {
+  const query = new URLSearchParams({ did: deviceId, upgrade: 'true', ptype: String(paymentType), args: '', rcp: 'false', cnt: '1' })
+  return `/dev/start?${query}`
+}
+
+export function buildWaterStopPath(deviceId: string) {
+  return `/dev/end?did=${encodeURIComponent(deviceId)}&rcp=false`
+}
+
+export function buildDeviceStatusPath(deviceId: string) {
+  return `/ui/app/dev/status?did=${encodeURIComponent(deviceId)}&more=false`
+}
+
+async function request(path: string, options: RequestOptions = {}) {
   if (!gateway) throw new Error('API_GATEWAY 未配置')
+  const version = options.version || currentVersion
   const response = await fetch(gateway + path, {
     method: options.method || 'GET',
     headers: {
       'Content-Type': 'application/json',
-      'ApplicationType': options.useApp ? '1,1' : '1,5',
-      'VersionCode': options.version || (options.useApp ? '3.1.9' : '2.0.178'),
+      ...(options.applicationType ? { ApplicationType: options.applicationType } : {}),
+      'Accept-Language': 'zh-Hans-CN;q=1',
+      'VersionCode': version,
       ...(options.token ? { Authorization: options.token } : {}),
-      'User-Agent': `Android_ilife798_${options.version || (options.useApp ? '3.1.9' : '2.0.178')}`
+      'User-Agent': `Android_ilife798_${version}`
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(30000),
+    redirect: 'error'
   })
-  if (options.useApp && (options.version || '3.1.9') === '3.1.9') {
-    const serverTime = Date.parse(response.headers.get('date') || '')
-    if (Number.isFinite(serverTime)) appServerTimeOffsetMillis = serverTime - Date.now()
-  }
+  const serverTime = Date.parse(response.headers.get('date') || '')
+  if (Number.isFinite(serverTime)) serverTimeOffsetMillis = serverTime - Date.now()
   const text = await response.text()
   let json: any
   try { json = JSON.parse(text) } catch { throw new Error(`上游返回异常（HTTP ${response.status}）`) }
@@ -45,38 +86,62 @@ export const upstream = {
   demo,
   async captcha(key: string) {
     if (demo) return { mime: 'image/svg+xml', bytes: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="180" height="64"><rect width="100%" height="100%" rx="10" fill="#14222b"/><text x="28" y="43" font-size="30" fill="#43c2aa" font-family="monospace">7988</text></svg>`) }
-    const rsp = await fetch(`${gateway}/captcha/?s=${encodeURIComponent(key)}&r=${Date.now()}`, { signal: AbortSignal.timeout(15000) })
+    const rsp = await fetch(`${gateway}/captcha/?s=${encodeURIComponent(key)}&r=${Date.now()}`, { signal: AbortSignal.timeout(15000), redirect: 'error' })
     return { mime: rsp.headers.get('content-type') || 'image/png', bytes: Buffer.from(await rsp.arrayBuffer()) }
   },
   async sendSms(phone: string, graphCode: string, key: string, useApp: boolean) {
     if (demo) return { code: 0, msg: '模拟短信已发送，验证码 798798' }
-    return request('/acc/login/code', { method: 'POST', body: { un: phone, authCode: graphCode, s: key }, useApp, version: useApp ? '3.1.9' : '2.0.83' })
+    // Latest sends no ApplicationType here; legacy clients use their selected channel.
+    return request('/acc/login/code', { method: 'POST', body: { un: phone, authCode: graphCode, s: key }, ...(protocol === 'legacy-dual' ? { applicationType: useApp ? '1,1' as const : '1,5' as const, version: useApp ? '3.1.9' : '2.0.83' } : {}) })
   },
   async login(phone: string, smsCode: string, useApp: boolean) {
     if (demo) return { code: 0, data: { al: { token: `demo-${useApp ? 'app' : 'user'}-${phone}`, uid: `uid-${phone.slice(-6)}` }, name: '演示用户' } }
-    const body: any = { openCode: '', authCode: smsCode, un: phone }
     const cid = process.env.API_CID?.trim()
-    // 设备控制登录不携带 cid；多个近期实测客户端均以此形状成功登录。
-    // 账户/积分通道在运营方分配了客户端标识时才发送 cid。
-    if (!useApp && cid) body.cid = cid
-
-    // 当前 App 协议直接向 /acc/login 提交短信验证码。旧部署如仍要求登录签名，
-    // 可显式启用 legacy 模式；不要让浏览器接触任何签名材料。
-    const legacyAppLogin = useApp && process.env.UPSTREAM_LOGIN_MODE === 'legacy'
-    const salt = signSalt(true)
-    if (legacyAppLogin && !salt) throw new Error('legacy 登录模式需要 SIGN_SALT 或 APP_SIGN_SALT')
-    const suffix = legacyAppLogin ? `?sign=${md5(`authCode=${smsCode}&un=${phone}${salt}`)}` : ''
-    return request('/acc/login' + suffix, { method: 'POST', body, useApp, version: useApp ? '3.1.9' : '2.0.83' })
+    // v1.3.10 uses the same configured cid for both login channels. Leaving it
+    // unset keeps compatibility with clients whose deployment has no assigned cid.
+    if (protocol === 'latest') {
+      return request('/acc/login', { method: 'POST', body: buildLoginBody(phone, smsCode, cid), applicationType: useApp ? '1,1' : '1,5' })
+    }
+    const body = useApp ? { authCode: smsCode, un: phone } : buildLoginBody(phone, smsCode, cid)
+    const salt = legacyLoginSalt()
+    if (useApp && !salt) throw new Error('legacy-dual 用水端登录需要 APP_SIGN_SALT')
+    const suffix = useApp ? `?sign=${md5(`authCode=${smsCode}&un=${phone}${salt}`)}` : ''
+    return request('/acc/login' + suffix, { method: 'POST', body, applicationType: useApp ? '1,1' : '1,5', version: useApp ? '3.1.9' : '2.0.83' })
   },
-  async viewInfo(token: string, useApp = false) { return demo ? { code: 0, data: { id: 'demo-uid', name: '演示用户' } } : request('/acc/view-info', { token, useApp }) },
+  async viewInfo(token: string, useApp = true) {
+    if (demo) return { code: 0, data: { id: 'demo-uid', name: '演示用户' } }
+    if (protocol === 'legacy-dual') {
+      return request('/acc/view-info', { token, applicationType: useApp ? '1,1' : '1,5', version: useApp ? '3.1.9' : '2.0.83' })
+    }
+    const response = await request('/ui/app/master', { token, applicationType: '1,1' })
+    if (response?.code !== 0) return response
+    const account = response?.data?.account || {}
+    return { ...response, data: { ...response.data, id: account.id, name: account.name } }
+  },
   async taskData(account: AccountSecret, useApp: boolean) {
     if (demo) return { code: 0, data: { missions: [{ refId: 'DEMO_BROWSE', name: '浏览饮水知识', score: 20, limit: 1 }], dailyRSP: { adId: 'DAILY_CHECK_IN', score: 5 }, accScoreRsp: { totalScore: account.available_score, validScore: account.available_score, limits: [], daily: { week: 0 } } } }
     const token = useApp ? account.appToken : account.userToken
-    const missions = await request('/acc/score/mission-lst', { token, useApp })
+    const applicationType: ApplicationType = protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1'
+    const version = protocol === 'legacy-dual' && !useApp ? '2.0.178' : '3.1.9'
+    const missions = await request('/acc/score/mission-lst', { token, applicationType, version })
     if (missions?.code === 0) {
+      if (protocol === 'legacy-dual') {
+        try {
+          const score = await request('/acc/score/acc-score', { token, applicationType, version })
+          if (score?.code === 0) missions.data.accScoreRsp = score.data
+        } catch { /* Keep the mission list; final verification will report failure. */ }
+      }
       try {
-        const history = await request('/acc/score/score-lst?page=1&size=50&hasCount=true&src=', { token, useApp })
-        missions.data.__todayDone = todayCompletedCounts(history)
+        const records: any[] = []
+        for (let page = 0; page < 5; page++) {
+          const history = await request(`/acc/score/score-lst?page=${page}&size=50&hasCount=1`, { token, applicationType, version })
+          if (history?.code !== 0) break
+          const data = history?.data
+          const items = Array.isArray(data) ? data : Array.isArray(data?.list) ? data.list : Array.isArray(data?.records) ? data.records : []
+          records.push(...items)
+          if (items.length < 50) break
+        }
+        missions.data.__todayDone = todayCompletedCounts({ data: records })
       } catch { /* 流水仅用于防重复；读取失败时继续使用任务列表的 limits。 */ }
     }
     return missions
@@ -85,52 +150,73 @@ export const upstream = {
     if (demo) return { code: 0, data: { addScore: score } }
     const token = useApp ? account.appToken : account.userToken
     const uid = account.uid || (await this.viewInfo(token, useApp))?.data?.id || ''
-    const body: any = signIn
-      ? { [useApp ? 'weekday' : 'weekDay']: ((new Date().getDay() + 6) % 7) + 1, adId }
-      : { adId, type: 101 }
-    if (useApp) Object.assign(body, { addScore: score, addScoreType: signIn ? 1 : (adId === '1705776998' ? 2 : 4) })
-    const signedPath = `/acc/score/score-send?sign=${sign(adId, token, uid, useApp)}${useApp ? '&s=1' : ''}`
-    return request(signedPath, { method: 'POST', body, token, useApp })
+    const salt = scoreSignSalt(useApp)
+    if (!salt) throw new Error(protocol === 'latest' ? 'SIGN_SALT 未配置' : `${useApp ? 'APP' : 'MINI'}_SIGN_SALT 未配置`)
+    const built = buildScoreSendRequest({ protocol, useApp, adId, score, signIn, token, uid, salt, nowMillis: protocol === 'legacy-dual' && useApp ? Date.now() + serverTimeOffsetMillis : Date.now() })
+    return request(built.path, { method: 'POST', body: built.body, token, applicationType: built.applicationType, version: built.version })
   },
   async accountScore(account: AccountSecret) {
     if (demo) return { code: 0, data: { validScore: account.available_score, totalScore: account.available_score } }
-    const useApp = !account.userToken
-    const response = await request('/acc/score/mission-lst', { token: useApp ? account.appToken : account.userToken, useApp })
-    return response?.code === 0 ? { code: 0, data: response?.data?.accScoreRsp || {} } : response
+    let failure: any = { code: -1, msg: '没有可用的积分登录信息' }
+    let best: any = null
+    for (const [token, useApp] of [[account.appToken, true], [account.userToken, false]] as const) {
+      if (!token) continue
+      try {
+        const applicationType: ApplicationType = protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1'
+        const version = protocol === 'legacy-dual' && !useApp ? '2.0.178' : '3.1.9'
+        const response = await request(protocol === 'legacy-dual' ? '/acc/score/acc-score' : '/acc/score/mission-lst', { token, applicationType, version })
+        if (response?.code !== 0) { failure = response; continue }
+        const data = protocol === 'legacy-dual' ? response?.data || {} : response?.data?.accScoreRsp || {}
+        const value = Number(data?.validScore ?? data?.totalScore)
+        if (Number.isFinite(value) && value >= 0 && (!best || value > Number(best.data?.validScore ?? best.data?.totalScore ?? -1))) best = { code: 0, data }
+      } catch (error) {
+        failure = { code: -1, msg: (error as Error).message }
+      }
+    }
+    return best || failure
   },
   async master(account: AccountSecret) {
     if (demo) return { code: 0, data: { devices: [] } }
-    const useApp = !!account.appToken
-    return request('/ui/app/master', { token: useApp ? account.appToken : account.userToken, useApp })
+    return request('/ui/app/master', { token: account.appToken || account.userToken, applicationType: '1,1' })
   },
   async setUseScore(account: AccountSecret, enabled: boolean) {
     if (demo) return { code: 0, data: { useScore: Number(enabled) } }
-    return request('/acc/upt', { method: 'POST', body: { useScore: Number(enabled) }, token: account.appToken, useApp: true, version: '3.1.9' })
+    return request('/acc/upt', { method: 'POST', body: { useScore: Number(enabled) }, token: account.appToken, applicationType: '1,1' })
   },
   async startWater(account: AccountSecret, deviceId: string, paymentType: 91 | 21) {
     if (demo) return { code: 0, data: { deviceId, paymentType } }
-    const query = new URLSearchParams({ did: deviceId, upgrade: 'true', ptype: String(paymentType), args: '', rcp: 'false', cnt: '1' })
-    return request(`/dev/start?${query}`, { token: account.appToken, useApp: true, version: '3.1.9' })
+    return request(buildWaterStartPath(deviceId, paymentType), { token: account.appToken, applicationType: '1,1' })
   },
   async stopWater(account: AccountSecret, deviceId: string) {
     if (demo) return { code: 0, data: { deviceId, payment: 0.18, waterMl: 720, score: 180 } }
-    return request(`/dev/end?did=${encodeURIComponent(deviceId)}&rcp=false`, { token: account.appToken, useApp: true, version: '3.1.9' })
+    return request(buildWaterStopPath(deviceId), { token: account.appToken, applicationType: '1,1' })
   },
-  async bills(account: AccountSecret, page: number) {
+  async wallet(account: AccountSecret) {
+    if (demo) return { code: 0, data: { aw: { id: 'demo-wallet', total: account.wallet_balance } } }
+    return request('/acc/wallet/owner?all=true', { token: account.appToken, applicationType: '1,1' })
+  },
+  async bills(account: AccountSecret, page: number, size = 20, status = 3) {
     if (demo) return { code: 0, data: [] }
-    return request(`/bill/lst-owner?page=${page}&size=20`, { token: account.appToken, useApp: true, version: '3.1.9' })
+    const query = new URLSearchParams({ page: String(page), size: String(size), hasCount: String(page === 0), status: String(status) })
+    return request(`/bill/lst-owner?${query}`, { token: account.appToken, applicationType: '1,1' })
   },
   async billDetail(account: AccountSecret, id: string) {
     if (demo) return { code: 0, data: { bill: { id, status: 3, type: 91, cata: 6, payment: .18 } } }
-    return request(`/bill/view-full?id=${encodeURIComponent(id)}`, { token: account.appToken, useApp: true, version: '3.1.9' })
+    return request(`/bill/view-full?id=${encodeURIComponent(id)}`, { token: account.appToken, applicationType: '1,1' })
+  },
+  async scoreHistory(account: AccountSecret, useApp: boolean, page = 0, size = 50) {
+    if (demo) return { code: 0, data: [] }
+    const token = useApp ? account.appToken : account.userToken
+    const query = new URLSearchParams({ page: String(page), size: String(size), hasCount: '1' })
+    return request(`/acc/score/score-lst?${query}`, { token, applicationType: protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1', version: protocol === 'legacy-dual' && !useApp ? '2.0.178' : '3.1.9' })
   },
   async deviceStatus(account: AccountSecret, deviceId: string) {
     if (demo) return { code: 0, data: { device: { status: 1, gene: { status: 99 } } } }
-    return request(`/ui/app/dev/status?did=${encodeURIComponent(deviceId)}&more=false`, { token: account.appToken, useApp: true, version: '3.1.9' })
+    return request(buildDeviceStatusPath(deviceId), { token: account.appToken, applicationType: '1,1' })
   },
   async resolveQrDevice(account: AccountSecret, qrId: string) {
     if (demo) return { code: -1, data: null }
-    return request(`/qr/use?id=${encodeURIComponent(qrId)}`, { token: account.appToken, useApp: true, version: '3.1.9' })
+    return request(`/qr/use?id=${encodeURIComponent(qrId)}`, { token: account.appToken, applicationType: '1,1' })
   }
 }
 
@@ -170,8 +256,10 @@ export function parseDeviceStatus(response: any) {
   if (response?.code !== 0) return null
   const device = response?.data?.device
   if (!device || typeof device !== 'object') return null
-  const deviceStatus = Number(device.status ?? 1)
-  const geneStatus = Number(device.gene?.status ?? 99)
+  if (device.status === undefined || device.gene?.status === undefined) return null
+  const deviceStatus = Number(device.status)
+  const geneStatus = Number(device.gene.status)
+  if (!Number.isFinite(deviceStatus) || !Number.isFinite(geneStatus)) return null
   return {
     online: deviceStatus !== 0,
     disabled: geneStatus === 98,
@@ -187,14 +275,26 @@ export function todayCompletedCounts(response: any, now = Date.now()) {
   const targetDay = shanghai.format(new Date(now))
   const result: Record<string, number> = {}
   for (const item of items) {
-    const rawTime = Number(item?.ctime ?? item?.createdAt ?? 0)
+    const value = item?.ctime ?? item?.createdAt ?? 0
+    const rawTime = typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value.trim()) ? Date.parse(value) : Number(value)
     if (!Number.isFinite(rawTime) || rawTime <= 0) continue
     const timestamp = rawTime < 100_000_000_000 ? rawTime * 1000 : rawTime
     if (shanghai.format(new Date(timestamp)) !== targetDay) continue
+    const nested = item?.data
+    const scoreKeys = ['score', 'spend', 'changeScore', 'change_score', 'amount', 'value', 'num', 'points', 'addScore']
+    const rawScore = scoreKeys.map(key => item?.[key] ?? nested?.[key]).find(value => value !== undefined && value !== null && value !== '')
+    const numericScore = Number(rawScore ?? 0)
+    const type = Number(item?.type ?? nested?.type ?? 0)
+    if (!Number.isFinite(numericScore) || numericScore <= 0 || type === 107 || item?.spend !== undefined || nested?.spend !== undefined) continue
     const refId = String(item?.data?.adId ?? item?.adId ?? '')
     if (refId) result[refId] = (result[refId] || 0) + 1
   }
   return result
+}
+
+export function shanghaiWeekday(now = Date.now()) {
+  const weekday = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', weekday: 'short' }).format(new Date(now))
+  return ({ Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6, Sun: 7 } as Record<string, number>)[weekday] || 1
 }
 
 export function normalizeDeviceId(raw: string) {

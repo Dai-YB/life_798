@@ -77,8 +77,22 @@ export function isStrongAdminPassword(password: string, username = '') {
   return !['password', 'admin123', 'change-this', 'change_me', 'changeme', 'example', 'life798', '12345678', 'qwerty'].some(part => lowered.includes(part))
 }
 
+export function isStrongAccessCode(code: string) {
+  if (code.length < 12 || code.length > 128) return false
+  if (![/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z\d]/].every(pattern => pattern.test(code))) return false
+  const lowered = code.toLowerCase()
+  return !['life798', '123456', 'password', 'qwerty', 'change-this', 'changeme', 'example'].some(part => lowered.includes(part))
+}
+
 export function assertProductionSecurity() {
-  if (process.env.DEMO_MODE !== 'false') return
+  const demo = process.env.DEMO_MODE !== 'false'
+  if (demo) {
+    const publicOrigin = process.env.PUBLIC_ORIGIN || ''
+    if (process.env.NODE_ENV === 'production' && !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(publicOrigin)) {
+      throw new Error('生产构建的 DEMO_MODE 必须明确配置本机 PUBLIC_ORIGIN；公开部署必须设置 DEMO_MODE=false')
+    }
+    return
+  }
   const username = process.env.ADMIN_USERNAME || ''
   const password = process.env.ADMIN_PASSWORD || ''
   const masterKey = process.env.MASTER_KEY || ''
@@ -88,8 +102,19 @@ export function assertProductionSecurity() {
   if (!isStrongAdminPassword(password, username)) {
     throw new Error('生产环境 ADMIN_PASSWORD 必须至少 16 位、包含至少三类字符，且不能包含账号或常见弱口令')
   }
-  if (masterKey.length < 32 || /replace|development|change-this/i.test(masterKey)) {
+  const distinct = new Set(masterKey).size
+  if (masterKey.length < 32 || distinct < 12 || /replace|development|change-this|^(.)\1+$/i.test(masterKey)) {
     throw new Error('生产环境 MASTER_KEY 必须是至少 32 位的随机密钥')
+  }
+  let gateway: URL
+  try { gateway = new URL(process.env.API_GATEWAY || '') } catch { throw new Error('生产环境必须配置有效的 API_GATEWAY') }
+  if (gateway.protocol !== 'https:') throw new Error('生产环境 API_GATEWAY 必须使用 HTTPS')
+  const protocol = process.env.UPSTREAM_PROTOCOL || 'latest'
+  if (!['latest', 'legacy-dual'].includes(protocol)) throw new Error('UPSTREAM_PROTOCOL 只能是 latest 或 legacy-dual')
+  if (!process.env.API_CID?.trim()) throw new Error('生产环境必须配置 API_CID')
+  if (protocol === 'latest' && !process.env.SIGN_SALT?.trim()) throw new Error('latest 协议必须配置 SIGN_SALT')
+  if (protocol === 'legacy-dual' && (!process.env.APP_SIGN_SALT?.trim() || !process.env.MINI_SIGN_SALT?.trim())) {
+    throw new Error('legacy-dual 协议必须分别配置 APP_SIGN_SALT 与 MINI_SIGN_SALT')
   }
   if (!process.env.PUBLIC_ORIGIN?.startsWith('https://') || process.env.COOKIE_SECURE === 'false') {
     throw new Error('生产环境必须配置 HTTPS 的 PUBLIC_ORIGIN，并启用安全 Cookie')
