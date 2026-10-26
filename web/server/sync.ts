@@ -413,11 +413,22 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
 
   db.transaction(() => {
     const current = getAccountById(accountId)
-    const financialWriteAllowed = !current?.last_financial_sync || current.last_financial_sync <= now
-    const scoreWriteAllowed = !current?.last_score_sync || current.last_score_sync <= now
+    const appGenerationCurrent = !!current && current.app_token === row.app_token
+    const userGenerationCurrent = !!current && current.user_token === row.user_token
+    // Score sync may combine both channels. If either credential used by this
+    // pass changed while requests were in flight, discard the aggregated asset
+    // snapshot rather than writing an old generation over the new login.
+    const scoreGenerationCurrent = (!row.app_token || appGenerationCurrent) && (!row.user_token || userGenerationCurrent)
+    const financialWriteAllowed = appGenerationCurrent && (!current?.last_financial_sync || current.last_financial_sync <= now)
+    const scoreWriteAllowed = scoreGenerationCurrent && (!current?.last_score_sync || current.last_score_sync <= now)
+    if (!appGenerationCurrent) result.walletBalance = null
+    if (!scoreGenerationCurrent) {
+      result.availableScore = null
+      result.todayGained = null
+    }
     if (result.walletBalance !== null && financialWriteAllowed) db.prepare('UPDATE accounts SET wallet_balance=? WHERE id=?').run(result.walletBalance, accountId)
     if (result.availableScore !== null && scoreWriteAllowed) db.prepare('UPDATE accounts SET available_score=? WHERE id=?').run(result.availableScore, accountId)
-    if (result.todayGained !== null) {
+    if (result.todayGained !== null && scoreGenerationCurrent) {
       const today = shanghaiDay(now)
       if (current?.last_score_sync && current.last_score_sync > now) {
         result.todayGained = current.today_gained
@@ -427,12 +438,15 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
         db.prepare('UPDATE accounts SET today_gained=? WHERE id=?').run(result.todayGained, accountId)
       }
     }
-    if (financialSynced) db.prepare('UPDATE accounts SET last_financial_sync=MAX(COALESCE(last_financial_sync,0),?) WHERE id=?').run(now, accountId)
-    if (scoreSynced) db.prepare('UPDATE accounts SET last_score_sync=MAX(COALESCE(last_score_sync,0),?) WHERE id=?').run(now, accountId)
-    if (financialSynced || scoreSynced || result.walletBalance !== null || result.availableScore !== null || result.todayGained !== null) {
+    if (financialSynced && appGenerationCurrent) db.prepare('UPDATE accounts SET last_financial_sync=MAX(COALESCE(last_financial_sync,0),?) WHERE id=?').run(now, accountId)
+    if (scoreSynced && scoreGenerationCurrent) db.prepare('UPDATE accounts SET last_score_sync=MAX(COALESCE(last_score_sync,0),?) WHERE id=?').run(now, accountId)
+    if ((financialSynced && appGenerationCurrent) || (scoreSynced && scoreGenerationCurrent) || result.walletBalance !== null || result.availableScore !== null || result.todayGained !== null) {
       db.prepare('UPDATE accounts SET updated_at=? WHERE id=?').run(now, accountId)
     }
-    applyLoginObservations(accountId, observations, now)
+    applyLoginObservations(accountId, {
+      user: userGenerationCurrent ? observations.user : { success: false, expired: false },
+      app: appGenerationCurrent ? observations.app : { success: false, expired: false }
+    }, now)
   })()
   return result
 }

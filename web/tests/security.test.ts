@@ -38,4 +38,12 @@ describe('用户访问口令策略', () => {
     expect(isStrongAccessCode('onlylowercasepassword')).toBe(false)
     expect(isStrongAccessCode('Water-Portal-84')).toBe(true)
   })
+
+  it('要求大小写字母、数字和符号四类字符全部存在', () => {
+    expect(isStrongAccessCode('water-portal-84')).toBe(false)
+    expect(isStrongAccessCode('WATER-PORTAL-84')).toBe(false)
+    expect(isStrongAccessCode('Water-Portal-XX')).toBe(false)
+    expect(isStrongAccessCode('WaterPortal842')).toBe(false)
+    expect(isStrongAccessCode('River!Quartz-84')).toBe(true)
+  })
 })

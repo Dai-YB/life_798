@@ -9,6 +9,59 @@ const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const shanghaiDay = (value = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value))
 const missionGapMs = 30_000
 const retryDelayMs = 60_000
+const defaultTaskCron = '15 9 * * *'
+const taskTimezone = 'Asia/Shanghai'
+type TaskSource = 'manual' | 'schedule'
+type ScheduledTask = ReturnType<typeof cron.schedule>
+
+let schedulerTask: ScheduledTask | null = null
+let schedulerStarted = false
+let batchPromise: Promise<TaskBatchResult> | null = null
+
+export type TaskSchedule = { cron: string; enabled: boolean }
+export type TaskBatchResult = {
+  source: TaskSource
+  eligible: number
+  completed: number
+  failed: number
+  startedAt: number
+  finishedAt: number
+}
+
+db.exec(`CREATE TABLE IF NOT EXISTS task_settings (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  cron TEXT NOT NULL,
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+  updated_at INTEGER NOT NULL
+)`)
+
+function validateTaskCron(expression: string) {
+  const normalized = String(expression || '').trim().replace(/\s+/g, ' ')
+  if (!cron.validate(normalized)) throw new Error('无效的积分任务定时表达式')
+  const fields = normalized.split(' ')
+  // 管理页面配置的是“每天几点”。拒绝秒级、每分钟或复杂表达式，避免误配置压垮上游。
+  if (fields.length !== 5 || !/^\d{1,2}$/.test(fields[0]) || !/^\d{1,2}$/.test(fields[1]) || fields.slice(2).some(field => field !== '*')) {
+    throw new Error('积分任务定时仅支持每天固定时间，格式为“分 时 * * *”')
+  }
+  const minute = Number(fields[0]), hour = Number(fields[1])
+  if (minute < 0 || minute > 59 || hour < 0 || hour > 23) throw new Error('积分任务定时时间超出范围')
+  return `${minute} ${hour} * * *`
+}
+
+function initialSchedule(): TaskSchedule {
+  const expression = validateTaskCron(process.env.TASK_CRON || defaultTaskCron)
+  const rawEnabled = String(process.env.TASK_SCHEDULER_ENABLED ?? 'true').trim().toLowerCase()
+  if (!['true', 'false', '1', '0'].includes(rawEnabled)) throw new Error('TASK_SCHEDULER_ENABLED 必须为 true 或 false')
+  return { cron: expression, enabled: rawEnabled === 'true' || rawEnabled === '1' }
+}
+
+function ensureTaskSettings() {
+  if (db.prepare('SELECT 1 FROM task_settings WHERE id=1').get()) return
+  const initial = initialSchedule()
+  db.prepare('INSERT INTO task_settings(id,cron,enabled,updated_at) VALUES(1,?,?,?)').run(initial.cron, Number(initial.enabled), Date.now())
+}
+
+ensureTaskSettings()
 
 async function sendWithSingleRateLimitRetry(send: () => Promise<any>, logs: string[], label: string) {
   let response = await send()
@@ -40,14 +93,20 @@ function scoreValue(data: any): number | null {
   return Number.isFinite(value) && value >= 0 ? value : null
 }
 
-export function runTasks(accountId: number, source: 'manual' | 'schedule' = 'manual') {
+export function runTasks(accountId: number, source: TaskSource = 'manual') {
   if (active.has(accountId)) throw new Error('该账号的任务正在执行')
   const row = getAccountById(accountId)
   if (!row || !row.enabled) throw new Error('账号不可用')
   if (row.auth_until < Date.now()) throw new Error('账号授权已到期')
-  const waterActive = db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND status IN ('starting','running','stopping','reconciling','settlement_pending')`).get(accountId)
-  if (waterActive) throw new Error('该账号正在取水或核验账单，请稍后运行积分任务')
-  const insert = db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,started_at) VALUES(?,?,?,?,?,?,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', Date.now())
+  const insert = db.transaction(() => {
+    const tokenRefresh = db.prepare('SELECT 1 FROM token_refresh_locks l JOIN accounts a ON a.phone=l.phone WHERE a.id=?').get(accountId)
+    if (tokenRefresh) throw new Error('该账号正在更新登录状态，请稍后运行积分任务')
+    const waterActive = db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND status IN ('starting','running','stopping','reconciling','settlement_pending')`).get(accountId)
+    if (waterActive) throw new Error('该账号正在取水或核验账单，请稍后运行积分任务')
+    const exchangeActive = db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(accountId)
+    if (exchangeActive) throw new Error('该账号正在兑换积分或核验兑换账单，请稍后运行积分任务')
+    return db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,started_at) VALUES(?,?,?,?,?,?,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', Date.now())
+  })()
   const runId = Number(insert.lastInsertRowid)
   active.add(accountId)
   return executeTasks(row, runId)
@@ -184,29 +243,97 @@ async function executeTasks(row: AccountRow, runId: number) {
   return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
 }
 
-export function startScheduler() {
-  const expression = process.env.TASK_CRON || '15 9 * * *'
+function taskConcurrency() {
   const configuredConcurrency = Number.parseInt(process.env.TASK_CONCURRENCY || '2', 10)
-  const concurrency = Number.isFinite(configuredConcurrency) ? Math.min(8, Math.max(1, configuredConcurrency)) : 2
-  let batchRunning = false
-  const task = cron.schedule(expression, () => {
-    if (batchRunning) return
-    const accounts = allAccounts().filter(account => account.enabled && account.auto_tasks && account.auth_until > Date.now())
-    batchRunning = true
-    void runScheduledAccounts(accounts, concurrency).finally(() => { batchRunning = false })
-  }, { timezone: 'Asia/Shanghai' })
-  return { expression, stop: () => task.stop() }
+  return Number.isFinite(configuredConcurrency) ? Math.min(8, Math.max(1, configuredConcurrency)) : 2
 }
 
-async function runScheduledAccounts(accounts: AccountRow[], concurrency: number) {
+async function runScheduledAccounts(accounts: AccountRow[], concurrency: number, source: TaskSource) {
   let cursor = 0
+  let completed = 0
+  let failed = 0
   const worker = async () => {
     while (cursor < accounts.length) {
       const account = accounts[cursor++]
-      try { await runTasks(account.id, 'schedule') } catch { /* 单个账号失败不阻断其他账号。 */ }
+      try {
+        const result = await runTasks(account.id, source) as { status?: string } | undefined
+        if (result?.status === 'failed') failed++
+        else completed++
+      } catch {
+        failed++ // 单个账号失败不阻断其他账号。
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, () => worker()))
+  return { completed, failed }
+}
+
+/**
+ * 运行所有符合条件的账号。账号间按 TASK_CONCURRENCY 有界并行，每个账号内部仍严格串行。
+ * 同一进程最多允许一个批次，防止“立即运行”和定时触发重叠。
+ */
+export function runAllTasks(source: TaskSource = 'manual'): Promise<TaskBatchResult> {
+  if (batchPromise) throw new Error('批量积分任务正在执行')
+  const startedAt = Date.now()
+  const accounts = allAccounts().filter(account => account.enabled && account.auto_tasks && account.auth_until > startedAt && (
+    upstream.demo || (!!account.app_token && account.app_login_valid !== 0) || (!!account.user_token && account.user_login_valid !== 0)
+  ))
+  const promise = (async () => {
+    try {
+      const result = await runScheduledAccounts(accounts, taskConcurrency(), source)
+      return { source, eligible: accounts.length, ...result, startedAt, finishedAt: Date.now() }
+    } finally {
+      batchPromise = null
+    }
+  })()
+  batchPromise = promise
+  return promise
+}
+
+export function getTaskSchedule(): TaskSchedule {
+  const row = db.prepare('SELECT cron,enabled FROM task_settings WHERE id=1').get() as { cron: string; enabled: number } | undefined
+  if (!row) throw new Error('积分任务计划配置不存在')
+  return { cron: validateTaskCron(row.cron), enabled: !!row.enabled }
+}
+
+/** 保存后立即重建计划；配置保存在 SQLite 中，容器重启后继续生效。 */
+export function updateTaskSchedule(expression: string, enabled: boolean): TaskSchedule {
+  if (typeof enabled !== 'boolean') throw new Error('enabled 必须为布尔值')
+  const normalized = validateTaskCron(expression)
+  db.prepare(`INSERT INTO task_settings(id,cron,enabled,updated_at) VALUES(1,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET cron=excluded.cron,enabled=excluded.enabled,updated_at=excluded.updated_at`)
+    .run(normalized, Number(enabled), Date.now())
+  rebuildScheduler()
+  return getTaskSchedule()
+}
+
+function rebuildScheduler() {
+  schedulerTask?.destroy()
+  schedulerTask = null
+  if (!schedulerStarted) return
+  const schedule = getTaskSchedule()
+  if (!schedule.enabled) return
+  schedulerTask = cron.schedule(schedule.cron, () => {
+    try {
+      void runAllTasks('schedule').catch(error => console.error('scheduled task batch failed', error))
+    } catch (error) {
+      console.warn('scheduled task batch skipped', (error as Error).message)
+    }
+  }, { timezone: taskTimezone })
+}
+
+export function startScheduler() {
+  schedulerStarted = true
+  rebuildScheduler()
+  return {
+    get expression() { return getTaskSchedule().cron },
+    get enabled() { return getTaskSchedule().enabled },
+    stop: () => {
+      schedulerStarted = false
+      schedulerTask?.destroy()
+      schedulerTask = null
+    }
+  }
 }
 
 export function activeTaskIds() { return new Set(active) }

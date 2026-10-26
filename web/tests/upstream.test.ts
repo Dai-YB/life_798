@@ -3,12 +3,14 @@ import {
   buildDeviceStatusPath,
   buildLoginBody,
   buildScoreSendRequest,
+  buildScoreExchangeBody,
   buildWaterStartPath,
   buildWaterStopPath,
   collectDevices,
   normalizeDeviceId,
   normalizeLoginResponse,
   parseDeviceStatus,
+  shouldFallbackToAlipay,
   todayCompletedCounts
 } from '../server/upstream.js'
 
@@ -23,6 +25,22 @@ describe('latest upstream request shapes', () => {
     expect(buildWaterStartPath('460088696945', 21)).toContain('ptype=21')
     expect(buildWaterStopPath('dev/with space')).toBe('/dev/end?did=dev%2Fwith%20space&rcp=false')
     expect(buildDeviceStatusPath('dev/with space')).toBe('/ui/app/dev/status?did=dev%2Fwith%20space&more=false')
+  })
+
+  it('falls back to Alipay only after an explicit wallet business failure', () => {
+    expect(shouldFallbackToAlipay({ code: 400, msg: '余额不足' })).toBe(true)
+    expect(shouldFallbackToAlipay({ code: '12', msg: '积分或钱包不足' })).toBe(true)
+    expect(shouldFallbackToAlipay({ code: 0 })).toBe(false)
+    expect(shouldFallbackToAlipay({ code: -99 })).toBe(false)
+    expect(shouldFallbackToAlipay(undefined)).toBe(false)
+    expect(shouldFallbackToAlipay({ msg: '响应不完整' })).toBe(false)
+  })
+
+  it('builds the verified score-to-wallet payload for all managed tiers', () => {
+    expect(buildScoreExchangeBody(' wallet-endpoint ', 100)).toEqual({ ep: { id: 'wallet-endpoint' }, score: 100, type: 1 })
+    expect(buildScoreExchangeBody('wallet-endpoint', 300)).toEqual({ ep: { id: 'wallet-endpoint' }, score: 300, type: 1 })
+    expect(buildScoreExchangeBody('wallet-endpoint', 1000)).toEqual({ ep: { id: 'wallet-endpoint' }, score: 1000, type: 1 })
+    expect(() => buildScoreExchangeBody(' ', 100)).toThrow('钱包信息缺失')
   })
 
   it('keeps latest single-salt and legacy dual-channel score contracts separate', () => {

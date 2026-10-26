@@ -1,7 +1,9 @@
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { decrypt, encrypt, hashAccessCode } from './crypto.js'
+import { decrypt, encrypt, hashAccessCode, verifyAccessCode } from './crypto.js'
+
+export const INITIAL_ACCESS_CODE = 'life798'
 
 const dbPath = resolve(process.env.DATABASE_PATH || './data/life798.db')
 mkdirSync(dirname(dbPath), { recursive: true })
@@ -11,11 +13,16 @@ db.pragma('foreign_keys = ON')
 db.pragma('busy_timeout = 5000')
 
 db.exec(`
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   phone TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL DEFAULT '',
   access_code_hash TEXT NOT NULL DEFAULT '',
+  must_change_access_code INTEGER NOT NULL DEFAULT 0,
   user_token TEXT NOT NULL DEFAULT '',
   app_token TEXT NOT NULL DEFAULT '',
   uid TEXT NOT NULL DEFAULT '',
@@ -100,6 +107,23 @@ CREATE TABLE IF NOT EXISTS task_runs (
   started_at INTEGER NOT NULL,
   finished_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS score_exchanges (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  bill_id TEXT NOT NULL UNIQUE,
+  request_key TEXT,
+  score INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  message TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS token_refresh_locks (
+  phone TEXT PRIMARY KEY,
+  account_id INTEGER,
+  platform TEXT NOT NULL,
+  started_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS water_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -111,6 +135,7 @@ CREATE TABLE IF NOT EXISTS water_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_account_time ON ledger(account_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_account_time ON task_runs(account_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_score_exchanges_account_time ON score_exchanges(account_id, created_at DESC);
 `)
 
 if (!(db.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).some(column => column.name === 'auto_deduct')) {
@@ -120,6 +145,7 @@ if (!(db.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>
 const accountColumns = new Set((db.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).map(column => column.name))
 for (const [name, definition] of [
   ['access_code_hash', "TEXT NOT NULL DEFAULT ''"],
+  ['must_change_access_code', 'INTEGER NOT NULL DEFAULT 0'],
   ['user_login_valid', 'INTEGER'],
   ['app_login_valid', 'INTEGER'],
   ['last_auth_check', 'INTEGER'],
@@ -127,6 +153,53 @@ for (const [name, definition] of [
 ] as const) {
   if (!accountColumns.has(name)) db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${definition}`)
 }
+
+const scoreExchangeColumns = new Set((db.prepare('PRAGMA table_info(score_exchanges)').all() as Array<{ name: string }>).map(column => column.name))
+if (!scoreExchangeColumns.has('request_key')) db.exec('ALTER TABLE score_exchanges ADD COLUMN request_key TEXT')
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_score_exchange_request_key
+  ON score_exchanges(account_id,request_key) WHERE request_key IS NOT NULL`)
+
+// The shared initial code is only a bootstrap credential. Existing strong
+// credentials are deliberately preserved; legacy accounts with no credential,
+// and accounts that were already using the documented initial code when this
+// column was introduced, must replace it before any business API is available.
+db.transaction(() => {
+  const migrationKey = 'initial-access-code-v1'
+  const alreadyMigrated = db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get(migrationKey)
+  if (alreadyMigrated) return
+  const rows = db.prepare('SELECT id,phone,access_code_hash FROM accounts').all() as Array<{ id: number; phone: string; access_code_hash: string }>
+  const setInitial = db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=1,updated_at=? WHERE id=?')
+  const requireChange = db.prepare('UPDATE accounts SET must_change_access_code=1,updated_at=? WHERE id=?')
+  for (const row of rows) {
+    const isLocalDemo = process.env.DEMO_MODE !== 'false' && row.phone === '13800000000'
+    if (!row.access_code_hash) {
+      setInitial.run(hashAccessCode(INITIAL_ACCESS_CODE), Date.now(), row.id)
+    } else if (!isLocalDemo && verifyAccessCode(INITIAL_ACCESS_CODE, row.access_code_hash)) {
+      requireChange.run(Date.now(), row.id)
+    }
+  }
+  db.prepare('INSERT INTO schema_meta(key,value) VALUES(?,?)').run(migrationKey, String(Date.now()))
+})()
+
+// This check deliberately runs on every real-service startup. A volume may be
+// created in local demo mode and later mounted into a real deployment, after
+// the one-time schema migration marker already exists. Never let the known demo
+// credential become a fully-authorized production credential in that case.
+if (process.env.DEMO_MODE === 'false') {
+  db.transaction(() => {
+    const rows = db.prepare('SELECT id,access_code_hash FROM accounts').all() as Array<{ id: number; access_code_hash: string }>
+    const requireChange = db.prepare('UPDATE accounts SET must_change_access_code=1,updated_at=? WHERE id=?')
+    for (const row of rows) {
+      if (verifyAccessCode(INITIAL_ACCESS_CODE, row.access_code_hash)) requireChange.run(Date.now(), row.id)
+    }
+  })()
+}
+
+db.transaction(() => {
+  // Product policy: every managed account participates in scheduled tasks and
+  // every water start enables points deduction. Keep old databases aligned.
+  db.prepare('UPDATE accounts SET auto_tasks=1,auto_deduct=1 WHERE auto_tasks<>1 OR auto_deduct<>1').run()
+})()
 
 const sessionColumns = new Set((db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>).map(column => column.name))
 if (!sessionColumns.has('credential_generation')) {
@@ -195,7 +268,7 @@ db.transaction(() => {
 })()
 
 export type AccountRow = {
-  id: number; phone: string; name: string; access_code_hash: string; user_token: string; app_token: string; uid: string; eid: string;
+  id: number; phone: string; name: string; access_code_hash: string; must_change_access_code: number; user_token: string; app_token: string; uid: string; eid: string;
   auth_until: number; enabled: number; auto_tasks: number; auto_deduct: number; available_score: number; wallet_balance: number;
   today_gained: number; last_score_sync: number | null; last_sign_date: string | null;
   user_login_valid: number | null; app_login_valid: number | null; last_auth_check: number | null; last_financial_sync: number | null;
@@ -213,6 +286,7 @@ export function publicAccount(row: AccountRow) {
   return {
     id: row.id, phone: row.phone, name: row.name || maskPhone(row.phone), authUntil: row.auth_until,
     hasAccessCode: !!row.access_code_hash,
+    mustChangeAccessCode: !!row.must_change_access_code,
     enabled: !!row.enabled, autoTasks: !!row.auto_tasks, autoDeduct: !!row.auto_deduct, availableScore: row.available_score,
     walletBalance: row.wallet_balance, todayGained: row.today_gained, lastScoreSync: row.last_score_sync,
     userLogin: !!row.user_token, appLogin: !!row.app_token,
@@ -228,34 +302,41 @@ export const getAccountByPhone = (phone: string) => db.prepare('SELECT * FROM ac
 export const getAccountById = (id: number) => db.prepare('SELECT * FROM accounts WHERE id=?').get(id) as AccountRow | undefined
 export const allAccounts = () => db.prepare('SELECT * FROM accounts ORDER BY created_at DESC').all() as AccountRow[]
 
-export function upsertAccount(input: { phone: string; name?: string; accessCode?: string; userToken?: string; appToken?: string; uid?: string; eid?: string; authUntil: number; enabled?: boolean; autoTasks?: boolean }) {
+export function upsertAccount(input: { phone: string; name?: string; accessCode?: string; mustChangeAccessCode?: boolean; userToken?: string; appToken?: string; uid?: string; eid?: string; authUntil: number; enabled?: boolean; autoTasks?: boolean }) {
   const now = Date.now()
   const prior = getAccountByPhone(input.phone)
   if (prior) {
     db.transaction(() => {
-      db.prepare(`UPDATE accounts SET name=?, access_code_hash=?, user_token=?, app_token=?, uid=?, eid=?, auth_until=?, enabled=?, auto_tasks=?, updated_at=? WHERE id=?`).run(
+      db.prepare(`UPDATE accounts SET name=?, access_code_hash=?, must_change_access_code=?, user_token=?, app_token=?, uid=?, eid=?, auth_until=?, enabled=?, auto_tasks=?,auto_deduct=1, updated_at=? WHERE id=?`).run(
         input.name ?? prior.name,
         input.accessCode === undefined ? prior.access_code_hash : hashAccessCode(input.accessCode),
+        input.mustChangeAccessCode === undefined ? prior.must_change_access_code : Number(input.mustChangeAccessCode),
         input.userToken === undefined ? prior.user_token : encrypt(input.userToken),
         input.appToken === undefined ? prior.app_token : encrypt(input.appToken),
         input.uid ?? prior.uid, input.eid ?? prior.eid, input.authUntil,
         input.enabled === undefined ? prior.enabled : Number(input.enabled),
         input.autoTasks === undefined ? prior.auto_tasks : Number(input.autoTasks), now, prior.id
       )
-      if (input.userToken !== undefined) db.prepare('UPDATE accounts SET user_login_valid=? WHERE id=?').run(input.userToken ? 1 : null, prior.id)
-      if (input.appToken !== undefined) db.prepare('UPDATE accounts SET app_login_valid=? WHERE id=?').run(input.appToken ? 1 : null, prior.id)
+      if (input.userToken !== undefined) db.prepare('UPDATE accounts SET user_login_valid=?,last_auth_check=? WHERE id=?').run(input.userToken ? 1 : null, now, prior.id)
+      if (input.appToken !== undefined) db.prepare('UPDATE accounts SET app_login_valid=?,last_auth_check=? WHERE id=?').run(input.appToken ? 1 : null, now, prior.id)
     })()
     return getAccountById(prior.id)!
   }
-  const result = db.prepare(`INSERT INTO accounts(phone,name,access_code_hash,user_token,app_token,uid,eid,auth_until,enabled,auto_tasks,user_login_valid,app_login_valid,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    input.phone, input.name || '', input.accessCode ? hashAccessCode(input.accessCode) : '', encrypt(input.userToken), encrypt(input.appToken), input.uid || '', input.eid || '', input.authUntil,
-    Number(input.enabled ?? true), Number(input.autoTasks ?? true), input.userToken ? 1 : null, input.appToken ? 1 : null, now, now
+  const result = db.prepare(`INSERT INTO accounts(phone,name,access_code_hash,must_change_access_code,user_token,app_token,uid,eid,auth_until,enabled,auto_tasks,auto_deduct,user_login_valid,app_login_valid,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    input.phone, input.name || '', input.accessCode ? hashAccessCode(input.accessCode) : '', Number(input.mustChangeAccessCode ?? false), encrypt(input.userToken), encrypt(input.appToken), input.uid || '', input.eid || '', input.authUntil,
+    Number(input.enabled ?? true), Number(input.autoTasks ?? true), 1, input.userToken ? 1 : null, input.appToken ? 1 : null, now, now
   )
+  if (input.userToken || input.appToken) db.prepare('UPDATE accounts SET last_auth_check=? WHERE id=?').run(now, result.lastInsertRowid)
   return getAccountById(Number(result.lastInsertRowid))!
 }
 
-export function setLoginValidity(accountId: number, platform: 'user' | 'app', valid: boolean, checkedAt = Date.now()) {
+export function setLoginValidity(accountId: number, platform: 'user' | 'app', valid: boolean, checkedAt = Date.now(), expectedEncryptedToken?: string) {
   const column = platform === 'app' ? 'app_login_valid' : 'user_login_valid'
+  const tokenColumn = platform === 'app' ? 'app_token' : 'user_token'
+  if (expectedEncryptedToken !== undefined) {
+    db.prepare(`UPDATE accounts SET ${column}=?,last_auth_check=?,updated_at=? WHERE id=? AND ${tokenColumn}=? AND (last_auth_check IS NULL OR last_auth_check<=?)`).run(Number(valid), checkedAt, checkedAt, accountId, expectedEncryptedToken, checkedAt)
+    return
+  }
   db.prepare(`UPDATE accounts SET ${column}=?,last_auth_check=?,updated_at=? WHERE id=? AND (last_auth_check IS NULL OR last_auth_check<=?)`).run(Number(valid), checkedAt, checkedAt, accountId, checkedAt)
 }
 
@@ -264,6 +345,23 @@ export function setLoginValidity(accountId: number, platform: 'user' | 'app', va
 db.prepare(`UPDATE task_runs SET status='failed',message='服务重启，任务已中断',finished_at=? WHERE status='running'`).run(Date.now())
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running_task_per_account
   ON task_runs(account_id) WHERE status='running'`)
+db.prepare("UPDATE score_exchanges SET status='failed',message='服务重启，兑换尚未提交上游',finished_at=? WHERE status='preparing'").run(Date.now())
+db.exec('DROP INDEX IF EXISTS idx_one_pending_score_exchange_per_account')
+db.exec(`CREATE UNIQUE INDEX idx_one_pending_score_exchange_per_account
+  ON score_exchanges(account_id) WHERE status IN ('preparing','pending')`)
+
+// A crash during upstream login leaves it unknown whether the previous token
+// was invalidated. Fail closed on the affected channel and require a fresh
+// verification instead of allowing business operations with a possibly stale
+// credential.
+db.transaction(() => {
+  const interrupted = db.prepare('SELECT phone,platform FROM token_refresh_locks').all() as Array<{ phone: string; platform: string }>
+  for (const lock of interrupted) {
+    const column = lock.platform === 'app' ? 'app_login_valid' : 'user_login_valid'
+    db.prepare(`UPDATE accounts SET ${column}=0,last_auth_check=?,updated_at=? WHERE phone=?`).run(Date.now(), Date.now(), lock.phone)
+  }
+  db.exec('DELETE FROM token_refresh_locks')
+})()
 
 export function seedDemo() {
   if (process.env.DEMO_MODE === 'false') return
@@ -274,11 +372,12 @@ export function seedDemo() {
   if (process.env.NODE_ENV === 'production' && !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(process.env.PUBLIC_ORIGIN || '')) return
   const existing = getAccountByPhone('13800000000')
   if (existing) {
-    if (!existing.access_code_hash) db.prepare('UPDATE accounts SET access_code_hash=?,updated_at=? WHERE id=?').run(hashAccessCode('life798'), Date.now(), existing.id)
+    if (!existing.access_code_hash) db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=0,updated_at=? WHERE id=?').run(hashAccessCode(INITIAL_ACCESS_CODE), Date.now(), existing.id)
+    else if (existing.must_change_access_code) db.prepare('UPDATE accounts SET must_change_access_code=0,updated_at=? WHERE id=?').run(Date.now(), existing.id)
     return
   }
   if (allAccounts().length) return
-  const account = upsertAccount({ phone: '13800000000', name: '长春理工 · 演示账号', accessCode: 'life798', authUntil: Date.now() + 31 * 86400000, enabled: true, autoTasks: true })
+  const account = upsertAccount({ phone: '13800000000', name: '长春理工 · 演示账号', accessCode: INITIAL_ACCESS_CODE, mustChangeAccessCode: false, authUntil: Date.now() + 31 * 86400000, enabled: true, autoTasks: true })
   db.prepare(`UPDATE accounts SET available_score=2380,wallet_balance=12.6,today_gained=25 WHERE id=?`).run(account.id)
   const now = Date.now()
   const add = db.prepare(`INSERT OR IGNORE INTO ledger(account_id,external_id,kind,title,amount_yuan,score_change,water_ml,occurred_at,details) VALUES(?,?,?,?,?,?,?,?,?)`)

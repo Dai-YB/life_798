@@ -48,6 +48,23 @@ export function buildWaterStartPath(deviceId: string, paymentType: 91 | 21) {
   return `/dev/start?${query}`
 }
 
+/**
+ * The device start endpoint may time out after the machine has already begun
+ * dispensing. Only an explicit upstream business failure is safe to retry with
+ * Alipay passwordless; an absent/malformed response must be reconciled instead
+ * of sending a second start command.
+ */
+export function shouldFallbackToAlipay(response: unknown) {
+  if (!response || typeof response !== 'object' || !('code' in response)) return false
+  const code = Number((response as { code: unknown }).code)
+  return Number.isFinite(code) && code !== 0 && code !== -99
+}
+
+export function buildScoreExchangeBody(endpointId: string, score: 100 | 300 | 1000) {
+  if (!endpointId.trim()) throw new Error('钱包信息缺失')
+  return { ep: { id: endpointId.trim() }, score, type: 1 }
+}
+
 export function buildWaterStopPath(deviceId: string) {
   return `/dev/end?did=${encodeURIComponent(deviceId)}&rcp=false`
 }
@@ -192,8 +209,17 @@ export const upstream = {
     return request(buildWaterStopPath(deviceId), { token: account.appToken, applicationType: '1,1' })
   },
   async wallet(account: AccountSecret) {
-    if (demo) return { code: 0, data: { aw: { id: 'demo-wallet', total: account.wallet_balance } } }
+    if (demo) return { code: 0, data: { aw: { id: 'demo-wallet', total: account.wallet_balance, ep: { id: 'demo-endpoint', name: '演示钱包' } } } }
     return request('/acc/wallet/owner?all=true', { token: account.appToken, applicationType: '1,1' })
+  },
+  async exchangeScore(account: AccountSecret, endpointId: string, score: 100 | 300 | 1000) {
+    if (demo) return { code: 0, data: { sn: `demo-exchange-${account.id}-${Date.now()}-${score}` } }
+    return request('/acc/score/score-use', {
+      method: 'POST',
+      body: buildScoreExchangeBody(endpointId, score),
+      token: account.appToken,
+      applicationType: '1,1'
+    })
   },
   async bills(account: AccountSecret, page: number, size = 20, status = 3) {
     if (demo) return { code: 0, data: [] }

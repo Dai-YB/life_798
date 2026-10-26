@@ -2,13 +2,17 @@ import { createHash } from 'node:crypto'
 import type { Request, Response } from 'express'
 import { db } from './db.js'
 
-type Scope = 'admin-login' | 'user-login'
+type Scope = 'admin-login' | 'user-login' | 'user-sms'
 type Policy = { maxFailures: number; windowMs: number; cooldownMs: number }
 type AttemptRow = { failures: number; window_started_at: number; blocked_until: number }
 
 const policies: Record<Scope, Policy> = {
   'admin-login': { maxFailures: 5, windowMs: 15 * 60_000, cooldownMs: 15 * 60_000 },
-  'user-login': { maxFailures: 8, windowMs: 15 * 60_000, cooldownMs: 10 * 60_000 }
+  'user-login': { maxFailures: 8, windowMs: 15 * 60_000, cooldownMs: 10 * 60_000 },
+  // A shared bootstrap code means an attacker can create fresh sessions. Count
+  // SMS sends by both source IP and account phone across sessions, and never
+  // clear this bucket after a successful verification.
+  'user-sms': { maxFailures: 5, windowMs: 60 * 60_000, cooldownMs: 60 * 60_000 }
 }
 
 const fingerprint = (kind: string, value: string) => createHash('sha256')
@@ -34,6 +38,18 @@ export function rejectIfCoolingDown(scope: Scope, req: Request, res: Response, p
   res.setHeader('Retry-After', String(seconds))
   res.status(429).json({ error: `登录失败次数过多，请在 ${Math.ceil(seconds / 60)} 分钟后重试`, retryAfter: seconds })
   return true
+}
+
+export function rejectIfSmsLimited(req: Request, res: Response, phone: string) {
+  const seconds = remainingCooldown('user-sms', req, phone)
+  if (!seconds) return false
+  res.setHeader('Retry-After', String(seconds))
+  res.status(429).json({ error: '安全验证短信发送过多，请稍后重试', retryAfter: seconds })
+  return true
+}
+
+export function recordSmsSend(req: Request, phone: string, now = Date.now()) {
+  return recordLoginFailure('user-sms', req, phone, now)
 }
 
 export function recordLoginFailure(scope: Scope, req: Request, principal: string, now = Date.now()) {
