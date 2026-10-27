@@ -11,7 +11,7 @@ import { accountSecret, allAccounts, db, getAccountById, getAccountByPhone, INIT
 import { credentialGeneration, hashAccessCode, newToken, safeEqual, sessionTokenHash, verifyAccessCode } from './crypto.js'
 import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, shouldFallbackToAlipay, upstream } from './upstream.js'
 import { parseBillDetail, parseBillList, parseDeviceInput, parseWalletOwner, resolveQrPayload } from './upstream-data.js'
-import { activeTaskIds, getTaskSchedule, runAllTasks, runTasks, startScheduler, updateTaskSchedule } from './tasks.js'
+import { activeTaskIds, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, isStrongAccessCode, recordLoginFailure, recordSmsSend, rejectIfCoolingDown, rejectIfSmsLimited } from './security.js'
 import { findSettlementForSession, syncAccountSnapshot } from './sync.js'
 
@@ -1061,6 +1061,23 @@ app.post('/api/admin/accounts/:id/tasks', admin, asyncRoute((req, res) => {
   catch (error) { return res.status(409).json({ error: (error as Error).message }) }
   return res.status(202).json({ ok: true, message: '积分任务已进入后台执行' })
 }))
+app.post('/api/admin/tasks/:id/pause', admin, (req, res) => {
+  const runId = Number(req.params.id)
+  if (!Number.isInteger(runId) || runId <= 0) return res.status(400).json({ error: '任务编号无效' })
+  try { return res.status(202).json({ ok: true, ...requestTaskPause(runId) }) }
+  catch (error) { return res.status(409).json({ error: (error as Error).message }) }
+})
+app.post('/api/admin/tasks/:id/retry', admin, (req, res) => {
+  const runId = Number(req.params.id)
+  if (!Number.isInteger(runId) || runId <= 0) return res.status(400).json({ error: '任务编号无效' })
+  try {
+    const accountId = taskRunAccount(runId)
+    void runTasks(accountId, 'manual').catch(error => console.error('retried admin task failed', error))
+    return res.status(202).json({ ok: true, accountId, message: '已从上游最新完成进度重新执行该账号' })
+  } catch (error) {
+    return res.status(409).json({ error: (error as Error).message })
+  }
+})
 app.get('/api/admin/task-settings', admin, (_req, res) => res.json(getTaskSchedule()))
 app.patch('/api/admin/task-settings', admin, (req, res) => {
   const body = z.object({ cron: z.string().min(1).max(64), enabled: z.boolean() }).parse(req.body)

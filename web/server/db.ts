@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
   gained INTEGER NOT NULL DEFAULT 0,
   message TEXT NOT NULL DEFAULT '',
   log TEXT NOT NULL DEFAULT '[]',
+  pause_requested INTEGER NOT NULL DEFAULT 0,
   started_at INTEGER NOT NULL,
   finished_at INTEGER
 );
@@ -113,6 +114,7 @@ CREATE TABLE IF NOT EXISTS task_rate_cooldowns (
   reason TEXT NOT NULL DEFAULT '',
   resume_count INTEGER NOT NULL DEFAULT 0,
   resume_day TEXT NOT NULL DEFAULT '',
+  auto_resume INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS score_exchanges (
@@ -170,6 +172,10 @@ db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_score_exchange_request_key
 const taskCooldownColumns = new Set((db.prepare('PRAGMA table_info(task_rate_cooldowns)').all() as Array<{ name: string }>).map(column => column.name))
 if (!taskCooldownColumns.has('resume_count')) db.exec('ALTER TABLE task_rate_cooldowns ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0')
 if (!taskCooldownColumns.has('resume_day')) db.exec("ALTER TABLE task_rate_cooldowns ADD COLUMN resume_day TEXT NOT NULL DEFAULT ''")
+if (!taskCooldownColumns.has('auto_resume')) db.exec('ALTER TABLE task_rate_cooldowns ADD COLUMN auto_resume INTEGER NOT NULL DEFAULT 1')
+
+const taskRunColumns = new Set((db.prepare('PRAGMA table_info(task_runs)').all() as Array<{ name: string }>).map(column => column.name))
+if (!taskRunColumns.has('pause_requested')) db.exec('ALTER TABLE task_runs ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0')
 
 // Product policy: every managed account may keep the shared default access
 // code. Existing custom credentials are preserved, missing credentials receive
@@ -334,7 +340,9 @@ export function setLoginValidity(accountId: number, platform: 'user' | 'app', va
 
 // 进程内任务锁无法跨重启恢复。把遗留的 running 记录明确标记为中断，
 // 以免页面永久显示“运行中”；取水会话则由启动后的账单/状态恢复器接管。
-db.prepare(`UPDATE task_runs SET status='failed',message='服务重启，任务已中断',finished_at=? WHERE status='running'`).run(Date.now())
+db.prepare(`UPDATE task_runs SET status=CASE WHEN pause_requested=1 THEN 'paused' ELSE 'failed' END,
+  message=CASE WHEN pause_requested=1 THEN '服务重启时完成暂停' ELSE '服务重启，任务已中断' END,
+  finished_at=? WHERE status='running'`).run(Date.now())
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running_task_per_account
   ON task_runs(account_id) WHERE status='running'`)
 db.prepare("UPDATE score_exchanges SET status='failed',message='服务重启，兑换尚未提交上游',finished_at=? WHERE status='preparing'").run(Date.now())

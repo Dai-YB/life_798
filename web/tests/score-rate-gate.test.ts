@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ScoreSubmissionGate, type ScoreRateEvent } from '../server/score-rate-gate.js'
+import { ScoreGatePauseError, ScoreSubmissionGate, type ScoreRateEvent } from '../server/score-rate-gate.js'
 
 describe('积分写请求全局排队', () => {
   it('把并发账号的提交串行化并保持最小间隔', async () => {
@@ -71,5 +71,44 @@ describe('积分写请求全局排队', () => {
 
     await expect(gate.run(async () => { throw new Error('network') }, () => {})).rejects.toThrow('network')
     await expect(gate.run(async () => ({ code: 0 }), () => {})).resolves.toEqual({ code: 0 })
+  })
+
+  it('安全暂停会中断发送前等待且不会提交请求', async () => {
+    let attempts = 0
+    const controller = new AbortController()
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 90_000,
+      rateLimitBackoffMs: [600_000, 1_800_000],
+      sleep: async () => { controller.abort() }
+    })
+
+    await expect(gate.run(async () => { attempts++; return { code: 0 } }, () => {}, 90_000, controller.signal))
+      .rejects.toBeInstanceOf(ScoreGatePauseError)
+    expect(attempts).toBe(0)
+  })
+
+  it('频控退避中暂停会返回已收到的结果且不再重试', async () => {
+    let now = 0
+    let attempts = 0
+    const waits: number[] = []
+    const controller = new AbortController()
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 90_000,
+      rateLimitBackoffMs: [600_000, 1_800_000],
+      now: () => now,
+      sleep: async ms => {
+        waits.push(ms)
+        if (waits.length === 1) controller.abort()
+        else now += ms
+      }
+    })
+
+    const response = await gate.run(async () => { attempts++; return { code: -98 } }, () => {}, 0, controller.signal)
+    const next = await gate.run(async () => { attempts++; return { code: 0 } }, () => {})
+
+    expect(response.code).toBe(-98)
+    expect(next.code).toBe(0)
+    expect(attempts).toBe(2)
+    expect(waits).toEqual([600_000, 600_000])
   })
 })

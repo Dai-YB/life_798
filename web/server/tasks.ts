@@ -2,10 +2,11 @@ import cron from 'node-cron'
 import { accountSecret, allAccounts, db, getAccountById, setLoginValidity, type AccountRow } from './db.js'
 import { shanghaiWeekday, upstream } from './upstream.js'
 import { mergedMissionList, type PlatformData } from './task-plan.js'
-import { ScoreSubmissionGate } from './score-rate-gate.js'
+import { ScoreGatePauseError, ScoreSubmissionGate } from './score-rate-gate.js'
 import { syncAccountSnapshot } from './sync.js'
 
 const active = new Set<number>()
+const activeControls = new Map<number, { runId: number; controller: AbortController }>()
 const shanghaiDay = (value = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value))
 const defaultTaskCron = '15 9 * * *'
 const taskTimezone = 'Asia/Shanghai'
@@ -87,7 +88,8 @@ async function sendWithAdaptiveRateLimit(
   send: () => Promise<any>,
   logs: string[],
   label: string,
-  initialDelayMs = 0
+  initialDelayMs = 0,
+  signal?: AbortSignal
 ) {
   return scoreGate.run(send, event => {
     if (event.type === 'spacing') {
@@ -95,7 +97,7 @@ async function sendWithAdaptiveRateLimit(
     } else {
       logs.push(`${label}：请求受限，进入 ${Math.ceil(event.waitMs / 60_000)} 分钟保护冷却后进行第 ${event.retry}/${event.maxRetries} 次恢复重试`)
     }
-  }, initialDelayMs)
+  }, initialDelayMs, signal)
 }
 
 function dailyReward(data: any, signedMask: number, weekday: number) {
@@ -144,30 +146,54 @@ export function runTasks(accountId: number, source: TaskSource = 'manual') {
     if (waterActive) throw new Error('该账号正在取水或核验账单，请稍后运行积分任务')
     const exchangeActive = db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(accountId)
     if (exchangeActive) throw new Error('该账号正在兑换积分或核验兑换账单，请稍后运行积分任务')
-    return db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,started_at) VALUES(?,?,?,?,?,?,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', Date.now())
+    return db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,pause_requested,started_at) VALUES(?,?,?,?,?,?,0,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', Date.now())
   })()
   const runId = Number(insert.lastInsertRowid)
+  const controller = new AbortController()
   active.add(accountId)
-  return executeTasks(row, runId)
+  activeControls.set(accountId, { runId, controller })
+  return executeTasks(row, runId, controller)
 }
 
-async function executeTasks(row: AccountRow, runId: number) {
+class TaskPauseError extends Error {
+  constructor() {
+    super('任务已安全暂停')
+    this.name = 'TaskPauseError'
+  }
+}
+
+async function executeTasks(row: AccountRow, runId: number, controller: AbortController) {
   const accountId = row.id
   const logs: string[] = []
   const update = (progress: number, message: string, gained = 0) => db.prepare('UPDATE task_runs SET progress=?,message=?,gained=?,log=? WHERE id=?').run(progress, message, gained, JSON.stringify(logs), runId)
   let gained = 0
   let rateLimitedUntil = 0
   let rateLimitResumeCount = 0
+  let pauseRequested = false
+  let pauseLogged = false
   const deadline = Date.now() + taskDeadlineMs
+  const isPauseRequested = () => controller.signal.aborted || !!(db.prepare('SELECT pause_requested FROM task_runs WHERE id=?').get(runId) as { pause_requested: number } | undefined)?.pause_requested
+  const notePause = () => {
+    if (!pauseLogged) logs.push('管理员已请求暂停；停止后续领取，并核验已经提交的结果')
+    pauseLogged = true
+    pauseRequested = true
+    db.prepare('UPDATE task_rate_cooldowns SET auto_resume=0,updated_at=? WHERE account_id=?').run(Date.now(), accountId)
+  }
+  const stopBeforeFirstWrite = () => {
+    if (!isPauseRequested()) return
+    notePause()
+    throw new TaskPauseError()
+  }
   const enterAccountCooldown = (reason: string) => {
     const day = shanghaiDay()
     const previous = db.prepare('SELECT resume_count,resume_day FROM task_rate_cooldowns WHERE account_id=?').get(accountId) as { resume_count: number; resume_day: string } | undefined
     rateLimitResumeCount = previous?.resume_day === day ? previous.resume_count + 1 : 1
     const cooldownMs = accountCooldownMs * Math.min(rateLimitResumeCount, maxAutomaticResumesPerDay)
     rateLimitedUntil = Date.now() + cooldownMs
-    db.prepare(`INSERT INTO task_rate_cooldowns(account_id,retry_after,reason,resume_count,resume_day,updated_at) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(account_id) DO UPDATE SET retry_after=excluded.retry_after,reason=excluded.reason,resume_count=excluded.resume_count,resume_day=excluded.resume_day,updated_at=excluded.updated_at`)
-      .run(accountId, rateLimitedUntil, reason, rateLimitResumeCount, day, Date.now())
+    const autoResume = isPauseRequested() ? 0 : 1
+    db.prepare(`INSERT INTO task_rate_cooldowns(account_id,retry_after,reason,resume_count,resume_day,auto_resume,updated_at) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(account_id) DO UPDATE SET retry_after=excluded.retry_after,reason=excluded.reason,resume_count=excluded.resume_count,resume_day=excluded.resume_day,auto_resume=excluded.auto_resume,updated_at=excluded.updated_at`)
+      .run(accountId, rateLimitedUntil, reason, rateLimitResumeCount, day, autoResume, Date.now())
     if (rateLimitResumeCount <= maxAutomaticResumesPerDay) {
       logs.push(`上游在两轮长退避后仍限制请求，本轮暂停；约 ${Math.ceil(cooldownMs / 60_000)} 分钟后服务器会自动读取最新进度并续跑`)
     } else {
@@ -190,6 +216,7 @@ async function executeTasks(row: AccountRow, runId: number) {
         } else logs.push(`用水端：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
       } catch (e) { logs.push(`用水端：${String((e as Error).message)}`) }
     }
+    stopBeforeFirstWrite()
     if (account.userToken || upstream.demo) {
       try {
         const rsp = await upstream.taskData(account, false)
@@ -202,6 +229,7 @@ async function executeTasks(row: AccountRow, runId: number) {
         } else logs.push(`积分端：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
       } catch (e) { logs.push(`积分端：${String((e as Error).message)}`) }
     }
+    stopBeforeFirstWrite()
     if (!platforms.length) throw new Error('两个登录端都无法读取任务，请重新验证')
     const knownScores = platforms.map(platform => scoreValue(platform.data)).filter((value): value is number => value !== null)
     const before = knownScores.length ? Math.max(...knownScores) : row.available_score
@@ -217,7 +245,9 @@ async function executeTasks(row: AccountRow, runId: number) {
       const rsp = await sendWithAdaptiveRateLimit(
         () => upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true),
         logs,
-        '每日签到'
+        '每日签到',
+        0,
+        controller.signal
       )
       if (rsp?.code === 0) {
         const points = planned.base + planned.rewards.reduce((sum: number, reward: any) => sum + reward.score, 0)
@@ -229,25 +259,40 @@ async function executeTasks(row: AccountRow, runId: number) {
         logs.push(`每日签到失败：${rsp?.msg || rsp?.code}`)
         if (rsp?.code === -98) enterAccountCooldown('每日签到')
       }
+      if (isPauseRequested()) notePause()
     } else if (dailySource) logs.push('每日签到：今日已完成')
     else logs.push('每日签到：当前任务列表未返回签到任务')
-    const work = rateLimitedUntil ? [] : mergedMissionList(platforms)
+    const work = rateLimitedUntil || pauseRequested ? [] : mergedMissionList(platforms)
     const totalRounds = work.reduce((sum, item) => sum + Math.max(0, item.total - item.completed), 0)
     let finishedRounds = 0
     missionLoop: for (let index = 0; index < work.length; index++) {
       const item = work[index]
       for (let round = item.completed + 1; round <= item.total; round++) {
+        if (isPauseRequested()) {
+          notePause()
+          break missionLoop
+        }
         if (Date.now() >= deadline) throw new Error('任务执行已达到安全时限')
         const label = `${item.platform} · ${item.name}（${round}/${item.total}）`
         update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label, gained)
         // v1.3.10 waits before every normal mission. Server deployments need a
         // stricter global gate because multiple accounts share one egress IP.
-        const rsp = await sendWithAdaptiveRateLimit(
-          () => upstream.sendScore(account, item.refId, item.score, item.useApp),
-          logs,
-          label,
-          upstream.demo ? 0 : missionGapMs
-        )
+        let rsp: any
+        try {
+          rsp = await sendWithAdaptiveRateLimit(
+            () => upstream.sendScore(account, item.refId, item.score, item.useApp),
+            logs,
+            label,
+            upstream.demo ? 0 : missionGapMs,
+            controller.signal
+          )
+        } catch (error) {
+          if (error instanceof ScoreGatePauseError) {
+            notePause()
+            break missionLoop
+          }
+          throw error
+        }
         finishedRounds++
         if (rsp?.code === 0) {
           gained += item.score
@@ -256,10 +301,9 @@ async function executeTasks(row: AccountRow, runId: number) {
           if (rsp?.code === -99) setLoginValidity(accountId, item.useApp ? 'app' : 'user', false)
           logs.push(`${label}失败：${rsp?.msg || rsp?.code}`)
         }
-        if (rsp?.code === -98) {
-          enterAccountCooldown(`${item.platform} · ${item.name}`)
-          break missionLoop
-        }
+        if (rsp?.code === -98) enterAccountCooldown(`${item.platform} · ${item.name}`)
+        if (isPauseRequested()) notePause()
+        if (rsp?.code === -98 || pauseRequested) break missionLoop
       }
     }
     let verified: number | null = upstream.demo ? before + gained : null
@@ -273,6 +317,7 @@ async function executeTasks(row: AccountRow, runId: number) {
       }
     }
     const now = Date.now()
+    if (isPauseRequested()) notePause()
     if (verified !== null) {
       const verifiedGained = Math.max(0, verified - before)
       const current = getAccountById(accountId)
@@ -285,7 +330,10 @@ async function executeTasks(row: AccountRow, runId: number) {
         catch (error) { logs.push(`积分流水同步待重试：${String((error as Error).message)}`) }
       }
       logs.push(`已核验，本次增加 ${verifiedGained} 分`)
-      if (rateLimitedUntil > now) {
+      if (pauseRequested) {
+        db.prepare(`UPDATE task_runs SET status='paused',gained=?,message=?,log=?,finished_at=? WHERE id=?`)
+          .run(verifiedGained, '已安全暂停，已提交积分完成核验', JSON.stringify(logs), now, runId)
+      } else if (rateLimitedUntil > now) {
         db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=?`)
           .run(verifiedGained, '部分任务受频控，积分已核验，等待冷却后续跑', JSON.stringify(logs), now, runId)
       } else {
@@ -297,17 +345,44 @@ async function executeTasks(row: AccountRow, runId: number) {
       if (!current?.last_score_sync || shanghaiDay(current.last_score_sync) !== shanghaiDay(now)) {
         db.prepare('UPDATE accounts SET today_gained=0,updated_at=? WHERE id=?').run(now, accountId)
       }
-      const pendingMessage = rateLimitedUntil > now
+      const pendingMessage = pauseRequested
+        ? '已安全暂停；已提交结果核验待确认'
+        : rateLimitedUntil > now
         ? '部分任务受频控，等待冷却后续跑；积分核验待确认'
         : '执行完成，核验待确认'
       logs.push(`${pendingMessage}${gained > 0 ? `；任务响应预计 +${gained} 分` : ''}`)
-      db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=0,message=?,log=?,finished_at=? WHERE id=?`).run(pendingMessage, JSON.stringify(logs), now, runId)
+      db.prepare(`UPDATE task_runs SET status=?,progress=?,gained=0,message=?,log=?,finished_at=? WHERE id=?`)
+        .run(pauseRequested ? 'paused' : 'pending', pauseRequested ? Math.min(99, Number((db.prepare('SELECT progress FROM task_runs WHERE id=?').get(runId) as { progress: number }).progress)) : 100, pendingMessage, JSON.stringify(logs), now, runId)
     }
   } catch (error) {
-    logs.push((error as Error).message)
-    db.prepare(`UPDATE task_runs SET status='failed',message=?,log=?,finished_at=? WHERE id=?`).run((error as Error).message, JSON.stringify(logs), Date.now(), runId)
-  } finally { active.delete(accountId) }
+    const paused = error instanceof TaskPauseError || error instanceof ScoreGatePauseError || isPauseRequested()
+    const message = paused ? '已安全暂停，可从最新进度重新执行' : (error as Error).message
+    if (paused) notePause()
+    else logs.push(message)
+    db.prepare(`UPDATE task_runs SET status=?,message=?,log=?,finished_at=? WHERE id=?`).run(paused ? 'paused' : 'failed', message, JSON.stringify(logs), Date.now(), runId)
+  } finally {
+    active.delete(accountId)
+    if (activeControls.get(accountId)?.runId === runId) activeControls.delete(accountId)
+  }
   return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
+}
+
+export function requestTaskPause(runId: number) {
+  const row = db.prepare('SELECT id,account_id,status FROM task_runs WHERE id=?').get(runId) as { id: number; account_id: number; status: string } | undefined
+  if (!row) throw new Error('任务记录不存在')
+  if (row.status !== 'running') throw new Error('该任务当前不在运行中')
+  const changed = db.prepare("UPDATE task_runs SET pause_requested=1,message='正在安全暂停' WHERE id=? AND status='running'").run(runId)
+  if (!changed.changes) throw new Error('任务状态已变化，请刷新后重试')
+  const control = activeControls.get(row.account_id)
+  if (control?.runId === runId) control.controller.abort()
+  return { runId, accountId: row.account_id, message: '暂停请求已提交；已发出的请求会先记录结果，然后停止后续任务' }
+}
+
+export function taskRunAccount(runId: number) {
+  const row = db.prepare('SELECT account_id,status FROM task_runs WHERE id=?').get(runId) as { account_id: number; status: string } | undefined
+  if (!row) throw new Error('任务记录不存在')
+  if (row.status === 'running') throw new Error('该任务仍在运行，请先暂停或等待完成')
+  return row.account_id
 }
 
 function taskConcurrency() {
@@ -363,7 +438,7 @@ async function resumeCooledAccounts() {
   const now = Date.now()
   const today = shanghaiDay(now)
   const ids = new Set((db.prepare(`SELECT account_id FROM task_rate_cooldowns
-    WHERE retry_after<=? AND resume_day=? AND resume_count<=?
+    WHERE retry_after<=? AND resume_day=? AND resume_count<=? AND auto_resume=1
     ORDER BY retry_after,account_id`).all(now, today, maxAutomaticResumesPerDay) as Array<{ account_id: number }>).map(row => row.account_id))
   if (!ids.size) return
   const accounts = allAccounts().filter(account => ids.has(account.id) && account.enabled && account.auto_tasks && account.auth_until > now)
