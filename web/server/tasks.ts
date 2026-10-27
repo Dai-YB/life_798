@@ -172,7 +172,6 @@ async function executeTasks(row: AccountRow, runId: number) {
         if (rsp?.code === -99) setLoginValidity(accountId, dailySource.useApp ? 'app' : 'user', false)
         logs.push(`每日签到失败：${rsp?.msg || rsp?.code}`)
       }
-      if (!upstream.demo) await wait(missionGapMs)
     } else if (dailySource) logs.push('每日签到：今日已完成')
     else logs.push('每日签到：当前任务列表未返回签到任务')
     const work = mergedMissionList(platforms)
@@ -184,6 +183,11 @@ async function executeTasks(row: AccountRow, runId: number) {
         if (Date.now() >= deadline) throw new Error('任务执行已达到 45 分钟安全上限')
         const label = `${item.platform} · ${item.name}（${round}/${item.total}）`
         update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label, gained)
+        // v1.3.10 deliberately waits before every normal mission, including the
+        // first one when daily sign-in is already complete. This prevents a
+        // mission-list/sign-in burst while avoiding an unnecessary 30-second
+        // wait after the final mission before balance verification.
+        if (!upstream.demo) await wait(missionGapMs)
         const rsp = await sendWithSingleRateLimitRetry(
           () => upstream.sendScore(account, item.refId, item.score, item.useApp),
           logs,
@@ -197,7 +201,6 @@ async function executeTasks(row: AccountRow, runId: number) {
           if (rsp?.code === -99) setLoginValidity(accountId, item.useApp ? 'app' : 'user', false)
           logs.push(`${label}失败：${rsp?.msg || rsp?.code}`)
         }
-        if (!upstream.demo) await wait(missionGapMs)
         if (rsp?.code === -98) {
           logs.push(`${item.platform} · ${item.name}仍受频控，跳过该任务剩余次数`)
           break

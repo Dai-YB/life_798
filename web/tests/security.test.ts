@@ -4,12 +4,14 @@ import { credentialGeneration, hashAccessCode, sessionTokenHash, verifyAccessCod
 
 describe('管理员密码策略', () => {
   it('拒绝短密码、常见口令和包含管理员账号的密码', () => {
-    expect(isStrongAdminPassword('Ab1!short', 'operator')).toBe(false)
+    expect(isStrongAdminPassword('Ab1!shrt', 'operator')).toBe(false)
     expect(isStrongAdminPassword('Password12345678!', 'operator')).toBe(false)
     expect(isStrongAdminPassword('Operator-2026-Safe!', 'operator')).toBe(false)
   })
 
-  it('接受不含账号且字符类别充分的长密码', () => {
+  it('接受至少九位且不含账号或常见弱口令的密码', () => {
+    expect(isStrongAdminPassword('ninechars', 'operator')).toBe(true)
+    expect(isStrongAdminPassword('Dyb031106', 'operator')).toBe(true)
     expect(isStrongAdminPassword('River!Quartz-84-Lantern', 'water_ops')).toBe(true)
   })
 })

@@ -85,9 +85,10 @@ export function clearLoginFailures(scope: Scope, req: Request, principal: string
 }
 
 export function isStrongAdminPassword(password: string, username = '') {
-  if (password.length < 16 || password.length > 128) return false
-  const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z\d]/].filter(pattern => pattern.test(password)).length
-  if (classes < 3) return false
+  // Product policy: more than eight characters. Keep the common-password and
+  // username checks below so lowering the former 16-character requirement
+  // does not turn well-known weak credentials into accepted admin passwords.
+  if (password.length < 9 || password.length > 128) return false
   const lowered = password.toLowerCase()
   if (username.length >= 3 && lowered.includes(username.toLowerCase())) return false
   return !['password', 'admin123', 'change-this', 'change_me', 'changeme', 'example', 'life798', '12345678', 'qwerty'].some(part => lowered.includes(part))
@@ -112,11 +113,11 @@ export function assertProductionSecurity() {
   const username = process.env.ADMIN_USERNAME || ''
   const password = process.env.ADMIN_PASSWORD || ''
   const masterKey = process.env.MASTER_KEY || ''
-  if (!/^[A-Za-z0-9_.-]{4,64}$/.test(username) || /^admin$/i.test(username)) {
-    throw new Error('生产环境 ADMIN_USERNAME 必须为 4-64 位且不能使用 admin')
+  if (!/^[A-Za-z0-9_.@+-]{4,128}$/.test(username) || /^admin$/i.test(username)) {
+    throw new Error('生产环境 ADMIN_USERNAME 必须为 4-128 位账号或邮箱格式，且不能使用 admin')
   }
   if (!isStrongAdminPassword(password, username)) {
-    throw new Error('生产环境 ADMIN_PASSWORD 必须至少 16 位、包含至少三类字符，且不能包含账号或常见弱口令')
+    throw new Error('生产环境 ADMIN_PASSWORD 必须至少 9 位，且不能包含管理员账号或常见弱口令')
   }
   const distinct = new Set(masterKey).size
   if (masterKey.length < 32 || distinct < 12 || /replace|development|change-this|^(.)\1+$/i.test(masterKey)) {
@@ -128,7 +129,13 @@ export function assertProductionSecurity() {
   const protocol = process.env.UPSTREAM_PROTOCOL || 'latest'
   if (!['latest', 'legacy-dual'].includes(protocol)) throw new Error('UPSTREAM_PROTOCOL 只能是 latest 或 legacy-dual')
   if (!process.env.API_CID?.trim()) throw new Error('生产环境必须配置 API_CID')
-  if (protocol === 'latest' && !process.env.SIGN_SALT?.trim()) throw new Error('latest 协议必须配置 SIGN_SALT')
+  if (protocol === 'latest') {
+    const salt = process.env.SIGN_SALT?.trim() || ''
+    if (!salt) throw new Error('latest 协议必须配置 SIGN_SALT')
+    if (salt === 'aslkdvcniu34h9tgufh278wv2') {
+      throw new Error('SIGN_SALT 是已失效的旧版值；请按 ilife798 v1.3.10 更新后再启动，避免所有签到和积分任务静默失败')
+    }
+  }
   if (protocol === 'legacy-dual' && (!process.env.APP_SIGN_SALT?.trim() || !process.env.MINI_SIGN_SALT?.trim())) {
     throw new Error('legacy-dual 协议必须分别配置 APP_SIGN_SALT 与 MINI_SIGN_SALT')
   }

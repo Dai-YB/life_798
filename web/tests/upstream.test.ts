@@ -36,10 +36,11 @@ describe('latest upstream request shapes', () => {
     expect(shouldFallbackToAlipay({ msg: '响应不完整' })).toBe(false)
   })
 
-  it('builds the verified score-to-wallet payload for all managed tiers', () => {
+  it('builds the verified score-to-wallet payload for v1.3.10 base-tier quantities', () => {
     expect(buildScoreExchangeBody(' wallet-endpoint ', 100)).toEqual({ ep: { id: 'wallet-endpoint' }, score: 100, type: 1 })
     expect(buildScoreExchangeBody('wallet-endpoint', 300)).toEqual({ ep: { id: 'wallet-endpoint' }, score: 300, type: 1 })
     expect(buildScoreExchangeBody('wallet-endpoint', 1000)).toEqual({ ep: { id: 'wallet-endpoint' }, score: 1000, type: 1 })
+    expect(() => buildScoreExchangeBody('wallet-endpoint', 350)).toThrow('100 的正整数倍')
     expect(() => buildScoreExchangeBody(' ', 100)).toThrow('钱包信息缺失')
   })
 
@@ -49,6 +50,7 @@ describe('latest upstream request shapes', () => {
       body: { adId: 'TASK_A', type: 101 }, applicationType: '1,1', version: '3.1.9'
     })
     expect(buildScoreSendRequest({ ...common, protocol: 'latest', useApp: false, signIn: false }).path).toMatch(/^\/acc\/score\/score-send\?sign=[a-f0-9]{32}&s=1$/)
+    expect(buildScoreSendRequest({ ...common, salt: 'AbCdEfGhIjKlMnOpQrStUvWxYz12345', protocol: 'latest', useApp: false, signIn: false }).path).toBe('/acc/score/score-send?sign=aa6e8f6e08b8d6e803654b07af39d91b&s=1')
     expect(buildScoreSendRequest({ ...common, protocol: 'legacy-dual', useApp: true, signIn: false })).toMatchObject({
       body: { adId: 'TASK_A', type: 101, addScore: 5, addScoreType: 4 }, applicationType: '1,1', version: '3.1.9'
     })

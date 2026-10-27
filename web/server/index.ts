@@ -101,11 +101,10 @@ function session(req: AuthRequest, res: Response, next: NextFunction) {
 }
 const admin = (req: AuthRequest, res: Response, next: NextFunction) => session(req, res, () => req.auth?.role === 'admin' ? next() : res.status(403).json({ error: '需要管理员权限' }))
 const user = (req: AuthRequest, res: Response, next: NextFunction) => session(req, res, () => req.auth?.accountId
-  ? req.auth.mustChangeAccessCode ? res.status(403).json({ error: '首次登录必须先修改访问口令', code: 'ACCESS_CODE_CHANGE_REQUIRED' })
-    : req.auth.authorizationExpired ? res.status(403).json({ error: '账号授权已到期：只能停止当前取水，请联系管理员续期' }) : next()
+  ? req.auth.authorizationExpired ? res.status(403).json({ error: '账号授权已到期：只能停止当前取水，请联系管理员续期' }) : next()
   : res.status(403).json({ error: '需要用户账号' }))
 const userAllowExpired = (req: AuthRequest, res: Response, next: NextFunction) => session(req, res, () => req.auth?.accountId
-  ? req.auth.mustChangeAccessCode ? res.status(403).json({ error: '首次登录必须先修改访问口令', code: 'ACCESS_CODE_CHANGE_REQUIRED' }) : next()
+  ? next()
   : res.status(403).json({ error: '需要用户账号' }))
 const accountFor = (req: AuthRequest) => accountSecret(getAccountById(req.auth!.accountId!)!)
 const activeWaterStatuses = "'starting','running','stopping','reconciling'"
@@ -175,7 +174,7 @@ app.post('/api/auth/login', asyncRoute((req, res) => {
   return res.json({ account: publicAccount(account), expiresAt: expires })
 }))
 app.post('/api/auth/admin', asyncRoute((req, res) => {
-  const body = z.object({ username: z.string().min(1).max(64), password: z.string().min(1).max(128) }).parse(req.body)
+  const body = z.object({ username: z.string().min(1).max(128), password: z.string().min(1).max(128) }).parse(req.body)
   if (rejectIfCoolingDown('admin-login', req, res, body.username)) return
   const usernameValid = safeEqual(body.username, adminUsername)
   const passwordValid = safeEqual(body.password, process.env.ADMIN_PASSWORD || '')
@@ -752,7 +751,7 @@ app.post('/api/admin/accounts', admin, asyncRoute((req, res) => {
   const body = z.object({ phone: phoneSchema, name: z.string().max(40).optional(), days: z.number().int().min(1).max(3650).default(30), enabled: z.boolean().default(true), userToken: z.string().optional(), appToken: z.string().optional() }).parse(req.body)
   const prior = getAccountByPhone(body.phone)
   if (prior) return res.status(409).json({ error: '该手机号账号已存在，请使用编辑或短信重新验证' })
-  const row = upsertAccount({ ...body, accessCode: INITIAL_ACCESS_CODE, mustChangeAccessCode: true, autoTasks: true, authUntil: Date.now() + body.days * 86400000 })
+  const row = upsertAccount({ ...body, accessCode: INITIAL_ACCESS_CODE, mustChangeAccessCode: false, autoTasks: true, authUntil: Date.now() + body.days * 86400000 })
   res.json({ account: publicAccount(row) })
 }))
 app.patch('/api/admin/accounts/:id', admin, asyncRoute((req, res) => {
@@ -775,10 +774,10 @@ app.post('/api/admin/accounts/:id/reset-access-code', admin, asyncRoute((req, re
   const active = db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND status IN (${blockingWaterStatuses})`).get(accountId)
   if (active) return res.status(409).json({ error: '该账号仍有取水或结算作业，请先停止并完成核验后再重置口令' })
   db.transaction(() => {
-    db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=1,auto_tasks=1,auto_deduct=1,updated_at=? WHERE id=?').run(hashAccessCode(INITIAL_ACCESS_CODE), Date.now(), accountId)
+    db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=0,auto_tasks=1,auto_deduct=1,updated_at=? WHERE id=?').run(hashAccessCode(INITIAL_ACCESS_CODE), Date.now(), accountId)
     db.prepare("DELETE FROM sessions WHERE account_id=? AND role='user'").run(accountId)
   })()
-  return res.json({ ok: true, initialAccessCode: INITIAL_ACCESS_CODE, account: publicAccount(getAccountById(accountId)!), message: '访问口令已重置，用户下次登录后必须设置强口令' })
+  return res.json({ ok: true, initialAccessCode: INITIAL_ACCESS_CODE, account: publicAccount(getAccountById(accountId)!), message: '访问口令已重置，用户可直接使用默认口令登录' })
 }))
 function finalizeScoreExchange(exchangeId: number, accountId: number, billId: string, score: number, completedAt = Date.now()) {
   return db.transaction(() => {
@@ -800,7 +799,7 @@ function finalizeScoreExchange(exchangeId: number, accountId: number, billId: st
 
 async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res: Response) {
   const body = z.object({
-    score: z.union([z.literal(100), z.literal(300), z.literal(1000)]),
+    score: z.number().int().min(100).max(100_000).refine(value => value % 100 === 0, '兑换积分必须是 100 的正整数倍'),
     requestId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/).optional(),
     confirmNew: z.literal(true).optional(),
     reconcileOnly: z.literal(true).optional()
@@ -1038,7 +1037,7 @@ app.post('/api/admin/verify', admin, asyncRoute(async (req, res) => {
       phone: body.phone,
       name: body.name || data.name || current?.name || '',
       accessCode: needsInitialAccessCode ? INITIAL_ACCESS_CODE : undefined,
-      mustChangeAccessCode: needsInitialAccessCode ? true : undefined,
+      mustChangeAccessCode: needsInitialAccessCode ? false : undefined,
       userToken: useApp ? undefined : token,
       appToken: useApp ? token : undefined,
       uid: data.uid || current?.uid || '',

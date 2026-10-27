@@ -60,8 +60,9 @@ export function shouldFallbackToAlipay(response: unknown) {
   return Number.isFinite(code) && code !== 0 && code !== -99
 }
 
-export function buildScoreExchangeBody(endpointId: string, score: 100 | 300 | 1000) {
+export function buildScoreExchangeBody(endpointId: string, score: number) {
   if (!endpointId.trim()) throw new Error('钱包信息缺失')
+  if (!Number.isSafeInteger(score) || score < 100 || score % 100 !== 0) throw new Error('兑换积分必须是 100 的正整数倍')
   return { ep: { id: endpointId.trim() }, score, type: 1 }
 }
 
@@ -169,7 +170,10 @@ export const upstream = {
     const uid = account.uid || (await this.viewInfo(token, useApp))?.data?.id || ''
     const salt = scoreSignSalt(useApp)
     if (!salt) throw new Error(protocol === 'latest' ? 'SIGN_SALT 未配置' : `${useApp ? 'APP' : 'MINI'}_SIGN_SALT 未配置`)
-    const built = buildScoreSendRequest({ protocol, useApp, adId, score, signIn, token, uid, salt, nowMillis: protocol === 'legacy-dual' && useApp ? Date.now() + serverTimeOffsetMillis : Date.now() })
+    // The signature is tied to a 30-second bucket. Use the upstream HTTP Date
+    // offset for every protocol so a slightly skewed VPS clock cannot make all
+    // otherwise-correct sign-in and mission requests fail at once.
+    const built = buildScoreSendRequest({ protocol, useApp, adId, score, signIn, token, uid, salt, nowMillis: Date.now() + serverTimeOffsetMillis })
     return request(built.path, { method: 'POST', body: built.body, token, applicationType: built.applicationType, version: built.version })
   },
   async accountScore(account: AccountSecret) {
@@ -212,7 +216,7 @@ export const upstream = {
     if (demo) return { code: 0, data: { aw: { id: 'demo-wallet', total: account.wallet_balance, ep: { id: 'demo-endpoint', name: '演示钱包' } } } }
     return request('/acc/wallet/owner?all=true', { token: account.appToken, applicationType: '1,1' })
   },
-  async exchangeScore(account: AccountSecret, endpointId: string, score: 100 | 300 | 1000) {
+  async exchangeScore(account: AccountSecret, endpointId: string, score: number) {
     if (demo) return { code: 0, data: { sn: `demo-exchange-${account.id}-${Date.now()}-${score}` } }
     return request('/acc/score/score-use', {
       method: 'POST',

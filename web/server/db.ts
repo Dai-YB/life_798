@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { decrypt, encrypt, hashAccessCode, verifyAccessCode } from './crypto.js'
+import { decrypt, encrypt, hashAccessCode } from './crypto.js'
 
 export const INITIAL_ACCESS_CODE = 'life798'
 
@@ -159,41 +159,21 @@ if (!scoreExchangeColumns.has('request_key')) db.exec('ALTER TABLE score_exchang
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_score_exchange_request_key
   ON score_exchanges(account_id,request_key) WHERE request_key IS NOT NULL`)
 
-// The shared initial code is only a bootstrap credential. Existing strong
-// credentials are deliberately preserved; legacy accounts with no credential,
-// and accounts that were already using the documented initial code when this
-// column was introduced, must replace it before any business API is available.
+// Product policy: every managed account may keep the shared default access
+// code. Existing custom credentials are preserved, missing credentials receive
+// the default, and old databases are cleared out of the retired forced-change
+// flow on every startup.
 db.transaction(() => {
-  const migrationKey = 'initial-access-code-v1'
-  const alreadyMigrated = db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get(migrationKey)
-  if (alreadyMigrated) return
-  const rows = db.prepare('SELECT id,phone,access_code_hash FROM accounts').all() as Array<{ id: number; phone: string; access_code_hash: string }>
-  const setInitial = db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=1,updated_at=? WHERE id=?')
-  const requireChange = db.prepare('UPDATE accounts SET must_change_access_code=1,updated_at=? WHERE id=?')
+  const rows = db.prepare('SELECT id,access_code_hash,must_change_access_code FROM accounts').all() as Array<{ id: number; access_code_hash: string; must_change_access_code: number }>
+  const setInitial = db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=0,updated_at=? WHERE id=?')
+  const clearForcedChange = db.prepare('UPDATE accounts SET must_change_access_code=0,updated_at=? WHERE id=?')
   for (const row of rows) {
-    const isLocalDemo = process.env.DEMO_MODE !== 'false' && row.phone === '13800000000'
     if (!row.access_code_hash) {
       setInitial.run(hashAccessCode(INITIAL_ACCESS_CODE), Date.now(), row.id)
-    } else if (!isLocalDemo && verifyAccessCode(INITIAL_ACCESS_CODE, row.access_code_hash)) {
-      requireChange.run(Date.now(), row.id)
-    }
+    } else if (row.must_change_access_code) clearForcedChange.run(Date.now(), row.id)
   }
-  db.prepare('INSERT INTO schema_meta(key,value) VALUES(?,?)').run(migrationKey, String(Date.now()))
+  db.prepare("INSERT INTO schema_meta(key,value) VALUES('persistent-default-access-code-v2',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(Date.now()))
 })()
-
-// This check deliberately runs on every real-service startup. A volume may be
-// created in local demo mode and later mounted into a real deployment, after
-// the one-time schema migration marker already exists. Never let the known demo
-// credential become a fully-authorized production credential in that case.
-if (process.env.DEMO_MODE === 'false') {
-  db.transaction(() => {
-    const rows = db.prepare('SELECT id,access_code_hash FROM accounts').all() as Array<{ id: number; access_code_hash: string }>
-    const requireChange = db.prepare('UPDATE accounts SET must_change_access_code=1,updated_at=? WHERE id=?')
-    for (const row of rows) {
-      if (verifyAccessCode(INITIAL_ACCESS_CODE, row.access_code_hash)) requireChange.run(Date.now(), row.id)
-    }
-  })()
-}
 
 db.transaction(() => {
   // Product policy: every managed account participates in scheduled tasks and
