@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { decrypt, encrypt, hashAccessCode } from './crypto.js'
+import { nextScoreReminderState } from './score-reminder.js'
 
 export const INITIAL_ACCESS_CODE = 'life798'
 
@@ -128,6 +129,14 @@ CREATE TABLE IF NOT EXISTS score_exchanges (
   created_at INTEGER NOT NULL,
   finished_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS score_exchange_reminders (
+  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  eligible INTEGER NOT NULL DEFAULT 0,
+  pending INTEGER NOT NULL DEFAULT 0,
+  cycle INTEGER NOT NULL DEFAULT 0,
+  last_score INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS token_refresh_locks (
   phone TEXT PRIMARY KEY,
   account_id INTEGER,
@@ -176,6 +185,9 @@ if (!taskCooldownColumns.has('auto_resume')) db.exec('ALTER TABLE task_rate_cool
 
 const taskRunColumns = new Set((db.prepare('PRAGMA table_info(task_runs)').all() as Array<{ name: string }>).map(column => column.name))
 if (!taskRunColumns.has('pause_requested')) db.exec('ALTER TABLE task_runs ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0')
+
+const scoreReminderColumns = new Set((db.prepare('PRAGMA table_info(score_exchange_reminders)').all() as Array<{ name: string }>).map(column => column.name))
+if (!scoreReminderColumns.has('cycle')) db.exec('ALTER TABLE score_exchange_reminders ADD COLUMN cycle INTEGER NOT NULL DEFAULT 0')
 
 // Product policy: every managed account may keep the shared default access
 // code. Existing custom credentials are preserved, missing credentials receive
@@ -299,6 +311,21 @@ export const maskPhone = (phone: string) => phone.replace(/(\d{3})\d{4}(\d{4})/,
 export const getAccountByPhone = (phone: string) => db.prepare('SELECT * FROM accounts WHERE phone=?').get(phone) as AccountRow | undefined
 export const getAccountById = (id: number) => db.prepare('SELECT * FROM accounts WHERE id=?').get(id) as AccountRow | undefined
 export const allAccounts = () => db.prepare('SELECT * FROM accounts ORDER BY created_at DESC').all() as AccountRow[]
+
+export const SCORE_EXCHANGE_MINIMUM = 100
+
+export function refreshScoreExchangeReminder(accountId: number, availableScore: number) {
+  const prior = db.prepare('SELECT eligible,pending,cycle FROM score_exchange_reminders WHERE account_id=?').get(accountId) as { eligible: number; pending: number; cycle: number } | undefined
+  const next = nextScoreReminderState(prior, availableScore, SCORE_EXCHANGE_MINIMUM)
+  db.prepare(`INSERT INTO score_exchange_reminders(account_id,eligible,pending,cycle,last_score,updated_at) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(account_id) DO UPDATE SET eligible=excluded.eligible,pending=excluded.pending,cycle=excluded.cycle,last_score=excluded.last_score,updated_at=excluded.updated_at`)
+    .run(accountId, next.eligible, next.pending, next.cycle, next.score, Date.now())
+  return { pending: !!next.pending, cycle: next.cycle, availableScore: next.score, minimumScore: next.minimumScore }
+}
+
+export function acknowledgeScoreExchangeReminder(accountId: number) {
+  return db.prepare('UPDATE score_exchange_reminders SET pending=0,updated_at=? WHERE account_id=? AND eligible=1').run(Date.now(), accountId).changes > 0
+}
 
 export function upsertAccount(input: { phone: string; name?: string; accessCode?: string; mustChangeAccessCode?: boolean; userToken?: string; appToken?: string; uid?: string; eid?: string; authUntil: number; enabled?: boolean; autoTasks?: boolean }) {
   const now = Date.now()

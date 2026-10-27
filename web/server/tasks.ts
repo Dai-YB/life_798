@@ -1,12 +1,12 @@
 import cron from 'node-cron'
-import { accountSecret, allAccounts, db, getAccountById, setLoginValidity, type AccountRow } from './db.js'
+import { accountSecret, allAccounts, db, getAccountById, refreshScoreExchangeReminder, setLoginValidity, type AccountRow } from './db.js'
 import { shanghaiWeekday, upstream } from './upstream.js'
 import { mergedMissionList, type PlatformData } from './task-plan.js'
 import { ScoreGatePauseError, ScoreSubmissionGate } from './score-rate-gate.js'
 import { syncAccountSnapshot } from './sync.js'
 
 const active = new Set<number>()
-const activeControls = new Map<number, { runId: number; controller: AbortController }>()
+const activeControls = new Map<number, { runId: number; pauseController: AbortController; forceController: AbortController }>()
 const shanghaiDay = (value = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value))
 const defaultTaskCron = '15 9 * * *'
 const taskTimezone = 'Asia/Shanghai'
@@ -149,10 +149,11 @@ export function runTasks(accountId: number, source: TaskSource = 'manual') {
     return db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,pause_requested,started_at) VALUES(?,?,?,?,?,?,0,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', Date.now())
   })()
   const runId = Number(insert.lastInsertRowid)
-  const controller = new AbortController()
+  const pauseController = new AbortController()
+  const forceController = new AbortController()
   active.add(accountId)
-  activeControls.set(accountId, { runId, controller })
-  return executeTasks(row, runId, controller)
+  activeControls.set(accountId, { runId, pauseController, forceController })
+  return executeTasks(row, runId, pauseController, forceController)
 }
 
 class TaskPauseError extends Error {
@@ -162,17 +163,17 @@ class TaskPauseError extends Error {
   }
 }
 
-async function executeTasks(row: AccountRow, runId: number, controller: AbortController) {
+async function executeTasks(row: AccountRow, runId: number, pauseController: AbortController, forceController: AbortController) {
   const accountId = row.id
   const logs: string[] = []
-  const update = (progress: number, message: string, gained = 0) => db.prepare('UPDATE task_runs SET progress=?,message=?,gained=?,log=? WHERE id=?').run(progress, message, gained, JSON.stringify(logs), runId)
+  const update = (progress: number, message: string, gained = 0) => db.prepare("UPDATE task_runs SET progress=?,message=?,gained=?,log=? WHERE id=? AND status='running'").run(progress, message, gained, JSON.stringify(logs), runId)
   let gained = 0
   let rateLimitedUntil = 0
   let rateLimitResumeCount = 0
   let pauseRequested = false
   let pauseLogged = false
   const deadline = Date.now() + taskDeadlineMs
-  const isPauseRequested = () => controller.signal.aborted || !!(db.prepare('SELECT pause_requested FROM task_runs WHERE id=?').get(runId) as { pause_requested: number } | undefined)?.pause_requested
+  const isPauseRequested = () => pauseController.signal.aborted || forceController.signal.aborted || !!(db.prepare('SELECT pause_requested FROM task_runs WHERE id=?').get(runId) as { pause_requested: number } | undefined)?.pause_requested
   const notePause = () => {
     if (!pauseLogged) logs.push('管理员已请求暂停；停止后续领取，并核验已经提交的结果')
     pauseLogged = true
@@ -206,7 +207,7 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
     // 与客户端一致：优先使用用水端 token，再以积分端 token 补充任务与完成状态。
     if (account.appToken || upstream.demo) {
       try {
-        const rsp = await upstream.taskData(account, true)
+        const rsp = await upstream.taskData(account, true, forceController.signal)
         if (rsp?.code === 0) {
           setLoginValidity(accountId, 'app', true)
           platforms.push({ useApp: true, label: '用水端', data: rsp.data })
@@ -219,7 +220,7 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
     stopBeforeFirstWrite()
     if (account.userToken || upstream.demo) {
       try {
-        const rsp = await upstream.taskData(account, false)
+        const rsp = await upstream.taskData(account, false, forceController.signal)
         if (rsp?.code === 0) {
           setLoginValidity(accountId, 'user', true)
           platforms.push({ useApp: false, label: '积分端', data: rsp.data })
@@ -243,11 +244,11 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
       update(10, '正在签到', gained)
       const planned = dailyReward(dailySource.data, signedMask, weekday)
       const rsp = await sendWithAdaptiveRateLimit(
-        () => upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true),
+        () => upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true, forceController.signal),
         logs,
         '每日签到',
         0,
-        controller.signal
+        pauseController.signal
       )
       if (rsp?.code === 0) {
         const points = planned.base + planned.rewards.reduce((sum: number, reward: any) => sum + reward.score, 0)
@@ -280,11 +281,11 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
         let rsp: any
         try {
           rsp = await sendWithAdaptiveRateLimit(
-            () => upstream.sendScore(account, item.refId, item.score, item.useApp),
+            () => upstream.sendScore(account, item.refId, item.score, item.useApp, false, forceController.signal),
             logs,
             label,
             upstream.demo ? 0 : missionGapMs,
-            controller.signal
+            pauseController.signal
           )
         } catch (error) {
           if (error instanceof ScoreGatePauseError) {
@@ -309,7 +310,7 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
     let verified: number | null = upstream.demo ? before + gained : null
     if (!upstream.demo) {
       try {
-        const score = await upstream.accountScore(account)
+        const score = await upstream.accountScore(account, forceController.signal)
         if (score?.code === 0) verified = scoreValue(score?.data)
         if (verified === null) logs.push(`积分核验暂不可用${score?.msg ? `：${score.msg}` : ''}`)
       } catch (error) {
@@ -324,6 +325,7 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
       const priorTodayGained = current?.last_score_sync && shanghaiDay(current.last_score_sync) === shanghaiDay(now) ? current.today_gained : 0
       const todayGained = priorTodayGained + verifiedGained
       db.prepare('UPDATE accounts SET available_score=?,today_gained=?,last_score_sync=?,updated_at=? WHERE id=?').run(verified, todayGained, now, now, accountId)
+      refreshScoreExchangeReminder(accountId, verified)
       if (verifiedGained > 0 && upstream.demo) db.prepare(`INSERT OR IGNORE INTO ledger(account_id,external_id,kind,title,score_change,occurred_at,details) VALUES(?,?,?,?,?,?,?)`).run(accountId, `task-${runId}`, 'score', '每日积分任务（演示）', verifiedGained, now, JSON.stringify({ runId, demo: true }))
       if (!upstream.demo) {
         try { await syncAccountSnapshot(accountId, { wallet: false, bills: false, scores: true }) }
@@ -331,14 +333,14 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
       }
       logs.push(`已核验，本次增加 ${verifiedGained} 分`)
       if (pauseRequested) {
-        db.prepare(`UPDATE task_runs SET status='paused',gained=?,message=?,log=?,finished_at=? WHERE id=?`)
+        db.prepare(`UPDATE task_runs SET status='paused',gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
           .run(verifiedGained, '已安全暂停，已提交积分完成核验', JSON.stringify(logs), now, runId)
       } else if (rateLimitedUntil > now) {
-        db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=?`)
+        db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
           .run(verifiedGained, '部分任务受频控，积分已核验，等待冷却后续跑', JSON.stringify(logs), now, runId)
       } else {
         db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
-        db.prepare(`UPDATE task_runs SET status='success',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=?`).run(verifiedGained, '执行完成，积分已核验', JSON.stringify(logs), now, runId)
+        db.prepare(`UPDATE task_runs SET status='success',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`).run(verifiedGained, '执行完成，积分已核验', JSON.stringify(logs), now, runId)
       }
     } else {
       const current = getAccountById(accountId)
@@ -351,7 +353,7 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
         ? '部分任务受频控，等待冷却后续跑；积分核验待确认'
         : '执行完成，核验待确认'
       logs.push(`${pendingMessage}${gained > 0 ? `；任务响应预计 +${gained} 分` : ''}`)
-      db.prepare(`UPDATE task_runs SET status=?,progress=?,gained=0,message=?,log=?,finished_at=? WHERE id=?`)
+      db.prepare(`UPDATE task_runs SET status=?,progress=?,gained=0,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
         .run(pauseRequested ? 'paused' : 'pending', pauseRequested ? Math.min(99, Number((db.prepare('SELECT progress FROM task_runs WHERE id=?').get(runId) as { progress: number }).progress)) : 100, pendingMessage, JSON.stringify(logs), now, runId)
     }
   } catch (error) {
@@ -359,10 +361,12 @@ async function executeTasks(row: AccountRow, runId: number, controller: AbortCon
     const message = paused ? '已安全暂停，可从最新进度重新执行' : (error as Error).message
     if (paused) notePause()
     else logs.push(message)
-    db.prepare(`UPDATE task_runs SET status=?,message=?,log=?,finished_at=? WHERE id=?`).run(paused ? 'paused' : 'failed', message, JSON.stringify(logs), Date.now(), runId)
+    db.prepare(`UPDATE task_runs SET status=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`).run(paused ? 'paused' : 'failed', message, JSON.stringify(logs), Date.now(), runId)
   } finally {
-    active.delete(accountId)
-    if (activeControls.get(accountId)?.runId === runId) activeControls.delete(accountId)
+    if (activeControls.get(accountId)?.runId === runId) {
+      activeControls.delete(accountId)
+      active.delete(accountId)
+    }
   }
   return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
 }
@@ -374,8 +378,32 @@ export function requestTaskPause(runId: number) {
   const changed = db.prepare("UPDATE task_runs SET pause_requested=1,message='正在安全暂停' WHERE id=? AND status='running'").run(runId)
   if (!changed.changes) throw new Error('任务状态已变化，请刷新后重试')
   const control = activeControls.get(row.account_id)
-  if (control?.runId === runId) control.controller.abort()
+  if (control?.runId === runId) control.pauseController.abort()
   return { runId, accountId: row.account_id, message: '暂停请求已提交；已发出的请求会先记录结果，然后停止后续任务' }
+}
+
+export function forceStopTask(runId: number) {
+  const row = db.prepare('SELECT id,account_id,status,log FROM task_runs WHERE id=?').get(runId) as { id: number; account_id: number; status: string; log: string } | undefined
+  if (!row) throw new Error('任务记录不存在')
+  if (row.status !== 'running') throw new Error('该任务当前不在运行中')
+  let logs: string[] = []
+  try { logs = JSON.parse(row.log || '[]') } catch { /* Keep a valid replacement log. */ }
+  logs.push('管理员已强制停止任务；未收到响应的上游请求结果可能需要下次同步确认')
+  const stoppedAt = Date.now()
+  const changed = db.transaction(() => {
+    const result = db.prepare("UPDATE task_runs SET status='stopped',pause_requested=1,message='已强制停止，账号操作已释放',log=?,finished_at=? WHERE id=? AND status='running'").run(JSON.stringify(logs), stoppedAt, runId)
+    if (result.changes) db.prepare('UPDATE task_rate_cooldowns SET auto_resume=0,updated_at=? WHERE account_id=?').run(stoppedAt, row.account_id)
+    return result.changes
+  })()
+  if (!changed) throw new Error('任务状态已变化，请刷新后重试')
+  const control = activeControls.get(row.account_id)
+  if (control?.runId === runId) {
+    control.pauseController.abort()
+    control.forceController.abort()
+    activeControls.delete(row.account_id)
+    active.delete(row.account_id)
+  }
+  return { runId, accountId: row.account_id, message: '任务已强制停止，账号现在可以登录、重新认证或启动取水' }
 }
 
 export function taskRunAccount(runId: number) {

@@ -16,7 +16,7 @@ const scoreSignSalt = (useApp: boolean) => protocol === 'latest'
 const legacyLoginSalt = () => process.env.APP_SIGN_SALT || ''
 
 type ApplicationType = '1,1' | '1,5'
-type RequestOptions = { method?: string; body?: unknown; token?: string; applicationType?: ApplicationType; version?: string }
+type RequestOptions = { method?: string; body?: unknown; token?: string; applicationType?: ApplicationType; version?: string; signal?: AbortSignal }
 
 export type UpstreamProtocol = 'latest' | 'legacy-dual'
 export function buildScoreSendRequest(input: { protocol: UpstreamProtocol; useApp: boolean; adId: string; score: number; signIn: boolean; token: string; uid: string; salt: string; nowMillis: number }) {
@@ -77,6 +77,7 @@ export function buildDeviceStatusPath(deviceId: string) {
 async function request(path: string, options: RequestOptions = {}) {
   if (!gateway) throw new Error('API_GATEWAY 未配置')
   const version = options.version || currentVersion
+  const timeoutSignal = AbortSignal.timeout(30000)
   const response = await fetch(gateway + path, {
     method: options.method || 'GET',
     headers: {
@@ -88,7 +89,7 @@ async function request(path: string, options: RequestOptions = {}) {
       'User-Agent': `Android_ilife798_${version}`
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    signal: AbortSignal.timeout(30000),
+    signal: options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal,
     redirect: 'error'
   })
   const serverTime = Date.parse(response.headers.get('date') || '')
@@ -126,33 +127,36 @@ export const upstream = {
     const suffix = useApp ? `?sign=${md5(`authCode=${smsCode}&un=${phone}${salt}`)}` : ''
     return request('/acc/login' + suffix, { method: 'POST', body, applicationType: useApp ? '1,1' : '1,5', version: useApp ? '3.1.9' : '2.0.83' })
   },
-  async viewInfo(token: string, useApp = true) {
+  async viewInfo(token: string, useApp = true, signal?: AbortSignal) {
     if (demo) return { code: 0, data: { id: 'demo-uid', name: '演示用户' } }
     if (protocol === 'legacy-dual') {
-      return request('/acc/view-info', { token, applicationType: useApp ? '1,1' : '1,5', version: useApp ? '3.1.9' : '2.0.83' })
+      return request('/acc/view-info', { token, applicationType: useApp ? '1,1' : '1,5', version: useApp ? '3.1.9' : '2.0.83', signal })
     }
-    const response = await request('/ui/app/master', { token, applicationType: '1,1' })
+    const response = await request('/ui/app/master', { token, applicationType: '1,1', signal })
     if (response?.code !== 0) return response
     const account = response?.data?.account || {}
     return { ...response, data: { ...response.data, id: account.id, name: account.name } }
   },
-  async taskData(account: AccountSecret, useApp: boolean) {
+  async taskData(account: AccountSecret, useApp: boolean, signal?: AbortSignal) {
     if (demo) return { code: 0, data: { missions: [{ refId: 'DEMO_BROWSE', name: '浏览饮水知识', score: 20, limit: 1 }], dailyRSP: { adId: 'DAILY_CHECK_IN', score: 5 }, accScoreRsp: { totalScore: account.available_score, validScore: account.available_score, limits: [], daily: { week: 0 } } } }
     const token = useApp ? account.appToken : account.userToken
     const applicationType: ApplicationType = protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1'
     const version = protocol === 'legacy-dual' && !useApp ? '2.0.178' : '3.1.9'
-    const missions = await request('/acc/score/mission-lst', { token, applicationType, version })
+    const missions = await request('/acc/score/mission-lst', { token, applicationType, version, signal })
     if (missions?.code === 0) {
       if (protocol === 'legacy-dual') {
         try {
-          const score = await request('/acc/score/acc-score', { token, applicationType, version })
+          const score = await request('/acc/score/acc-score', { token, applicationType, version, signal })
           if (score?.code === 0) missions.data.accScoreRsp = score.data
-        } catch { /* Keep the mission list; final verification will report failure. */ }
+        } catch (error) {
+          if (signal?.aborted) throw error
+          /* Keep the mission list; final verification will report failure. */
+        }
       }
       try {
         const records: any[] = []
         for (let page = 0; page < 5; page++) {
-          const history = await request(`/acc/score/score-lst?page=${page}&size=50&hasCount=1`, { token, applicationType, version })
+          const history = await request(`/acc/score/score-lst?page=${page}&size=50&hasCount=1`, { token, applicationType, version, signal })
           if (history?.code !== 0) break
           const data = history?.data
           const items = Array.isArray(data) ? data : Array.isArray(data?.list) ? data.list : Array.isArray(data?.records) ? data.records : []
@@ -160,23 +164,26 @@ export const upstream = {
           if (items.length < 50) break
         }
         missions.data.__todayDone = todayCompletedCounts({ data: records })
-      } catch { /* 流水仅用于防重复；读取失败时继续使用任务列表的 limits。 */ }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        /* 流水仅用于防重复；读取失败时继续使用任务列表的 limits。 */
+      }
     }
     return missions
   },
-  async sendScore(account: AccountSecret, adId: string, score: number, useApp: boolean, signIn = false) {
+  async sendScore(account: AccountSecret, adId: string, score: number, useApp: boolean, signIn = false, signal?: AbortSignal) {
     if (demo) return { code: 0, data: { addScore: score } }
     const token = useApp ? account.appToken : account.userToken
-    const uid = account.uid || (await this.viewInfo(token, useApp))?.data?.id || ''
+    const uid = account.uid || (await this.viewInfo(token, useApp, signal))?.data?.id || ''
     const salt = scoreSignSalt(useApp)
     if (!salt) throw new Error(protocol === 'latest' ? 'SIGN_SALT 未配置' : `${useApp ? 'APP' : 'MINI'}_SIGN_SALT 未配置`)
     // The signature is tied to a 30-second bucket. Use the upstream HTTP Date
     // offset for every protocol so a slightly skewed VPS clock cannot make all
     // otherwise-correct sign-in and mission requests fail at once.
     const built = buildScoreSendRequest({ protocol, useApp, adId, score, signIn, token, uid, salt, nowMillis: Date.now() + serverTimeOffsetMillis })
-    return request(built.path, { method: 'POST', body: built.body, token, applicationType: built.applicationType, version: built.version })
+    return request(built.path, { method: 'POST', body: built.body, token, applicationType: built.applicationType, version: built.version, signal })
   },
-  async accountScore(account: AccountSecret) {
+  async accountScore(account: AccountSecret, signal?: AbortSignal) {
     if (demo) return { code: 0, data: { validScore: account.available_score, totalScore: account.available_score } }
     let failure: any = { code: -1, msg: '没有可用的积分登录信息' }
     let best: any = null
@@ -185,12 +192,13 @@ export const upstream = {
       try {
         const applicationType: ApplicationType = protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1'
         const version = protocol === 'legacy-dual' && !useApp ? '2.0.178' : '3.1.9'
-        const response = await request(protocol === 'legacy-dual' ? '/acc/score/acc-score' : '/acc/score/mission-lst', { token, applicationType, version })
+        const response = await request(protocol === 'legacy-dual' ? '/acc/score/acc-score' : '/acc/score/mission-lst', { token, applicationType, version, signal })
         if (response?.code !== 0) { failure = response; continue }
         const data = protocol === 'legacy-dual' ? response?.data || {} : response?.data?.accScoreRsp || {}
         const value = Number(data?.validScore ?? data?.totalScore)
         if (Number.isFinite(value) && value >= 0 && (!best || value > Number(best.data?.validScore ?? best.data?.totalScore ?? -1))) best = { code: 0, data }
       } catch (error) {
+        if (signal?.aborted) throw error
         failure = { code: -1, msg: (error as Error).message }
       }
     }

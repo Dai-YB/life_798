@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { accountSecret, db, getAccountById, setLoginValidity } from './db.js'
+import { accountSecret, db, getAccountById, refreshScoreExchangeReminder, setLoginValidity } from './db.js'
 import {
   estimateWaterMl,
   parseBillDetail,
@@ -427,7 +427,10 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
       result.todayGained = null
     }
     if (result.walletBalance !== null && financialWriteAllowed) db.prepare('UPDATE accounts SET wallet_balance=? WHERE id=?').run(result.walletBalance, accountId)
-    if (result.availableScore !== null && scoreWriteAllowed) db.prepare('UPDATE accounts SET available_score=? WHERE id=?').run(result.availableScore, accountId)
+    if (result.availableScore !== null && scoreWriteAllowed) {
+      db.prepare('UPDATE accounts SET available_score=? WHERE id=?').run(result.availableScore, accountId)
+      refreshScoreExchangeReminder(accountId, result.availableScore)
+    }
     if (result.todayGained !== null && scoreGenerationCurrent) {
       const today = shanghaiDay(now)
       if (current?.last_score_sync && current.last_score_sync > now) {

@@ -7,11 +7,11 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
-import { accountSecret, allAccounts, db, getAccountById, getAccountByPhone, INITIAL_ACCESS_CODE, maskPhone, publicAccount, seedDemo, setLoginValidity, upsertAccount } from './db.js'
+import { acknowledgeScoreExchangeReminder, accountSecret, allAccounts, db, getAccountById, getAccountByPhone, INITIAL_ACCESS_CODE, maskPhone, publicAccount, refreshScoreExchangeReminder, seedDemo, setLoginValidity, upsertAccount } from './db.js'
 import { credentialGeneration, hashAccessCode, newToken, safeEqual, sessionTokenHash, verifyAccessCode } from './crypto.js'
 import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, shouldFallbackToAlipay, upstream } from './upstream.js'
 import { parseBillDetail, parseBillList, parseDeviceInput, parseWalletOwner, resolveQrPayload } from './upstream-data.js'
-import { activeTaskIds, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
+import { activeTaskIds, forceStopTask, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, isStrongAccessCode, recordLoginFailure, recordSmsSend, rejectIfCoolingDown, rejectIfSmsLimited } from './security.js'
 import { findSettlementForSession, syncAccountSnapshot } from './sync.js'
 
@@ -347,18 +347,25 @@ app.get('/api/dashboard', userAllowExpired, asyncRoute((req, res) => {
     backgroundSyncAttemptAt.set(account.id, Date.now())
     void syncAccountSnapshot(account.id).catch(error => console.error('background account sync failed', error))
   }
+  const pendingExchange = !!db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(account.id)
+  const reminder = refreshScoreExchangeReminder(account.id, account.available_score)
   return res.json({
     account: {
       ...publicAccount(account),
-      pendingExchange: !!db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(account.id)
+      pendingExchange
     },
     devices,
     usage: { today: totals(day), month: totals(month), year: totals(year) },
     running: running ? { ...running, result: readWaterResult(running), canStop: running.status === 'running' || (running.status === 'reconciling' && !!readWaterResult(running).uncertainStart) } : null,
     latestWater: latestWater ? { ...latestWater, result: readWaterResult(latestWater) } : null,
+    scoreExchangeReminder: reminder.pending && !pendingExchange && account.enabled && account.auth_until > Date.now() ? reminder : null,
     demo: upstream.demo
   })
 }))
+app.post('/api/account/score-exchange-reminder/ack', user, (req: AuthRequest, res) => {
+  acknowledgeScoreExchangeReminder(req.auth!.accountId!)
+  return res.json({ ok: true })
+})
 
 app.post('/api/devices', user, asyncRoute(async (req, res) => {
   const body = z.object({ raw: z.string().min(1), alias: z.string().max(40).optional() }).parse(req.body)
@@ -788,6 +795,8 @@ function finalizeScoreExchange(exchangeId: number, accountId: number, billId: st
     // first-screen snapshot immediately; the forced sync below replaces it with
     // the authoritative upstream balances when available.
     db.prepare('UPDATE accounts SET available_score=MAX(0,available_score-?),wallet_balance=wallet_balance+?,updated_at=? WHERE id=?').run(score, walletCredit, completedAt, accountId)
+    const updated = getAccountById(accountId)
+    if (updated) refreshScoreExchangeReminder(accountId, updated.available_score)
     // Real score history is imported immediately below using its official
     // upstream id. Creating a second synthetic id here would duplicate the
     // same type=105 debit in the user's ledger. Demo mode has no upstream
@@ -1065,6 +1074,12 @@ app.post('/api/admin/tasks/:id/pause', admin, (req, res) => {
   const runId = Number(req.params.id)
   if (!Number.isInteger(runId) || runId <= 0) return res.status(400).json({ error: '任务编号无效' })
   try { return res.status(202).json({ ok: true, ...requestTaskPause(runId) }) }
+  catch (error) { return res.status(409).json({ error: (error as Error).message }) }
+})
+app.post('/api/admin/tasks/:id/stop', admin, (req, res) => {
+  const runId = Number(req.params.id)
+  if (!Number.isInteger(runId) || runId <= 0) return res.status(400).json({ error: '任务编号无效' })
+  try { return res.json({ ok: true, ...forceStopTask(runId) }) }
   catch (error) { return res.status(409).json({ error: (error as Error).message }) }
 })
 app.post('/api/admin/tasks/:id/retry', admin, (req, res) => {
