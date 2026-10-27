@@ -107,6 +107,14 @@ CREATE TABLE IF NOT EXISTS task_runs (
   started_at INTEGER NOT NULL,
   finished_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS task_rate_cooldowns (
+  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  retry_after INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  resume_count INTEGER NOT NULL DEFAULT 0,
+  resume_day TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS score_exchanges (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -158,6 +166,10 @@ const scoreExchangeColumns = new Set((db.prepare('PRAGMA table_info(score_exchan
 if (!scoreExchangeColumns.has('request_key')) db.exec('ALTER TABLE score_exchanges ADD COLUMN request_key TEXT')
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_score_exchange_request_key
   ON score_exchanges(account_id,request_key) WHERE request_key IS NOT NULL`)
+
+const taskCooldownColumns = new Set((db.prepare('PRAGMA table_info(task_rate_cooldowns)').all() as Array<{ name: string }>).map(column => column.name))
+if (!taskCooldownColumns.has('resume_count')) db.exec('ALTER TABLE task_rate_cooldowns ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0')
+if (!taskCooldownColumns.has('resume_day')) db.exec("ALTER TABLE task_rate_cooldowns ADD COLUMN resume_day TEXT NOT NULL DEFAULT ''")
 
 // Product policy: every managed account may keep the shared default access
 // code. Existing custom credentials are preserved, missing credentials receive

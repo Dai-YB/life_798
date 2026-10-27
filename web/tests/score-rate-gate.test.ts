@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest'
+import { ScoreSubmissionGate, type ScoreRateEvent } from '../server/score-rate-gate.js'
+
+describe('积分写请求全局排队', () => {
+  it('把并发账号的提交串行化并保持最小间隔', async () => {
+    let now = 0
+    const waits: number[] = []
+    const sends: number[] = []
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 90_000,
+      rateLimitBackoffMs: [600_000, 1_800_000],
+      now: () => now,
+      sleep: async ms => { waits.push(ms); now += ms }
+    })
+
+    const first = gate.run(async () => { sends.push(now); return { code: 0 } }, () => {}, 90_000)
+    const second = gate.run(async () => { sends.push(now); return { code: 0 } }, () => {}, 90_000)
+    await Promise.all([first, second])
+
+    expect(sends).toEqual([90_000, 180_000])
+    expect(waits).toEqual([90_000, 90_000])
+  })
+
+  it('命中频控后依次执行两轮长退避', async () => {
+    let now = 0
+    let attempts = 0
+    const events: ScoreRateEvent[] = []
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 90_000,
+      rateLimitBackoffMs: [600_000, 1_800_000],
+      now: () => now,
+      sleep: async ms => { now += ms }
+    })
+
+    const response = await gate.run(async () => ({ code: ++attempts < 3 ? -98 : 0 }), event => events.push(event))
+
+    expect(response.code).toBe(0)
+    expect(attempts).toBe(3)
+    expect(now).toBe(2_400_000)
+    expect(events).toEqual([
+      { type: 'rate-limit', waitMs: 600_000, retry: 1, maxRetries: 2 },
+      { type: 'rate-limit', waitMs: 1_800_000, retry: 2, maxRetries: 2 }
+    ])
+  })
+
+  it('两轮长退避后仍受限时停止当前提交', async () => {
+    let now = 0
+    let attempts = 0
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 90_000,
+      rateLimitBackoffMs: [600_000, 1_800_000],
+      now: () => now,
+      sleep: async ms => { now += ms }
+    })
+
+    const response = await gate.run(async () => { attempts++; return { code: -98 } }, () => {})
+
+    expect(response.code).toBe(-98)
+    expect(attempts).toBe(3)
+    expect(now).toBe(2_400_000)
+  })
+
+  it('单次发送异常不会阻塞队列中的后续账号', async () => {
+    let now = 0
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 90_000,
+      rateLimitBackoffMs: [600_000, 1_800_000],
+      now: () => now,
+      sleep: async ms => { now += ms }
+    })
+
+    await expect(gate.run(async () => { throw new Error('network') }, () => {})).rejects.toThrow('network')
+    await expect(gate.run(async () => ({ code: 0 }), () => {})).resolves.toEqual({ code: 0 })
+  })
+})

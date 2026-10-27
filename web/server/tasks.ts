@@ -2,21 +2,41 @@ import cron from 'node-cron'
 import { accountSecret, allAccounts, db, getAccountById, setLoginValidity, type AccountRow } from './db.js'
 import { shanghaiWeekday, upstream } from './upstream.js'
 import { mergedMissionList, type PlatformData } from './task-plan.js'
+import { ScoreSubmissionGate } from './score-rate-gate.js'
 import { syncAccountSnapshot } from './sync.js'
 
 const active = new Set<number>()
-const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const shanghaiDay = (value = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value))
-const missionGapMs = 30_000
-const retryDelayMs = 60_000
 const defaultTaskCron = '15 9 * * *'
 const taskTimezone = 'Asia/Shanghai'
-type TaskSource = 'manual' | 'schedule'
+type TaskSource = 'manual' | 'schedule' | 'recovery'
 type ScheduledTask = ReturnType<typeof cron.schedule>
 
 let schedulerTask: ScheduledTask | null = null
 let schedulerStarted = false
 let batchPromise: Promise<TaskBatchResult> | null = null
+let cooldownRecoveryTimer: NodeJS.Timeout | null = null
+
+function boundedMinutes(name: string, fallback: number, minimum: number, maximum: number) {
+  const parsed = Number.parseInt(process.env[name] || String(fallback), 10)
+  return (Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, parsed)) : fallback) * 60_000
+}
+
+function boundedSeconds(name: string, fallback: number, minimum: number, maximum: number) {
+  const parsed = Number.parseInt(process.env[name] || String(fallback), 10)
+  return (Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, parsed)) : fallback) * 1000
+}
+
+const missionGapMs = boundedSeconds('SCORE_TASK_GAP_SECONDS', 90, 30, 300)
+const rateLimitRetryMs = boundedMinutes('SCORE_RATE_LIMIT_RETRY_MINUTES', 10, 1, 60)
+const rateLimitFinalRetryMs = boundedMinutes('SCORE_RATE_LIMIT_FINAL_RETRY_MINUTES', 30, 5, 120)
+const accountCooldownMs = boundedMinutes('SCORE_ACCOUNT_COOLDOWN_MINUTES', 60, 15, 360)
+const taskDeadlineMs = boundedMinutes('SCORE_TASK_DEADLINE_MINUTES', 240, 60, 720)
+const maxAutomaticResumesPerDay = 2
+const scoreGate = new ScoreSubmissionGate({
+  minIntervalMs: upstream.demo ? 0 : missionGapMs,
+  rateLimitBackoffMs: upstream.demo ? [] : [rateLimitRetryMs, rateLimitFinalRetryMs]
+})
 
 export type TaskSchedule = { cron: string; enabled: boolean }
 export type TaskBatchResult = {
@@ -63,14 +83,19 @@ function ensureTaskSettings() {
 
 ensureTaskSettings()
 
-async function sendWithSingleRateLimitRetry(send: () => Promise<any>, logs: string[], label: string) {
-  let response = await send()
-  if (response?.code === -98) {
-    logs.push(`${label}：请求受限，60 秒后重试一次`)
-    await wait(retryDelayMs)
-    response = await send()
-  }
-  return response
+async function sendWithAdaptiveRateLimit(
+  send: () => Promise<any>,
+  logs: string[],
+  label: string,
+  initialDelayMs = 0
+) {
+  return scoreGate.run(send, event => {
+    if (event.type === 'spacing') {
+      logs.push(`${label}：按安全间隔等待 ${Math.ceil(event.waitMs / 1000)} 秒`)
+    } else {
+      logs.push(`${label}：请求受限，进入 ${Math.ceil(event.waitMs / 60_000)} 分钟保护冷却后进行第 ${event.retry}/${event.maxRetries} 次恢复重试`)
+    }
+  }, initialDelayMs)
 }
 
 function dailyReward(data: any, signedMask: number, weekday: number) {
@@ -95,9 +120,23 @@ function scoreValue(data: any): number | null {
 
 export function runTasks(accountId: number, source: TaskSource = 'manual') {
   if (active.has(accountId)) throw new Error('该账号的任务正在执行')
+  if (active.size > 0) throw new Error('另一个账号的积分任务正在执行；多账号按顺序串行处理')
   const row = getAccountById(accountId)
   if (!row || !row.enabled) throw new Error('账号不可用')
   if (row.auth_until < Date.now()) throw new Error('账号授权已到期')
+  const now = Date.now()
+  let cooldown = db.prepare('SELECT retry_after,resume_count,resume_day FROM task_rate_cooldowns WHERE account_id=?').get(accountId) as { retry_after: number; resume_count: number; resume_day: string } | undefined
+  const today = shanghaiDay(now)
+  if (cooldown && cooldown.resume_day !== today) {
+    db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
+    cooldown = undefined
+  } else if (cooldown && cooldown.resume_count > maxAutomaticResumesPerDay) {
+    throw new Error('该账号今日多次受到上游频控，已停止继续尝试，将在次日计划中从未完成进度继续')
+  }
+  if (cooldown?.retry_after && cooldown.retry_after > now) {
+    const minutes = Math.max(1, Math.ceil((cooldown.retry_after - now) / 60_000))
+    throw new Error(`上游频控保护中，请约 ${minutes} 分钟后再试`)
+  }
   const insert = db.transaction(() => {
     const tokenRefresh = db.prepare('SELECT 1 FROM token_refresh_locks l JOIN accounts a ON a.phone=l.phone WHERE a.id=?').get(accountId)
     if (tokenRefresh) throw new Error('该账号正在更新登录状态，请稍后运行积分任务')
@@ -117,7 +156,24 @@ async function executeTasks(row: AccountRow, runId: number) {
   const logs: string[] = []
   const update = (progress: number, message: string, gained = 0) => db.prepare('UPDATE task_runs SET progress=?,message=?,gained=?,log=? WHERE id=?').run(progress, message, gained, JSON.stringify(logs), runId)
   let gained = 0
-  const deadline = Date.now() + 45 * 60_000
+  let rateLimitedUntil = 0
+  let rateLimitResumeCount = 0
+  const deadline = Date.now() + taskDeadlineMs
+  const enterAccountCooldown = (reason: string) => {
+    const day = shanghaiDay()
+    const previous = db.prepare('SELECT resume_count,resume_day FROM task_rate_cooldowns WHERE account_id=?').get(accountId) as { resume_count: number; resume_day: string } | undefined
+    rateLimitResumeCount = previous?.resume_day === day ? previous.resume_count + 1 : 1
+    const cooldownMs = accountCooldownMs * Math.min(rateLimitResumeCount, maxAutomaticResumesPerDay)
+    rateLimitedUntil = Date.now() + cooldownMs
+    db.prepare(`INSERT INTO task_rate_cooldowns(account_id,retry_after,reason,resume_count,resume_day,updated_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(account_id) DO UPDATE SET retry_after=excluded.retry_after,reason=excluded.reason,resume_count=excluded.resume_count,resume_day=excluded.resume_day,updated_at=excluded.updated_at`)
+      .run(accountId, rateLimitedUntil, reason, rateLimitResumeCount, day, Date.now())
+    if (rateLimitResumeCount <= maxAutomaticResumesPerDay) {
+      logs.push(`上游在两轮长退避后仍限制请求，本轮暂停；约 ${Math.ceil(cooldownMs / 60_000)} 分钟后服务器会自动读取最新进度并续跑`)
+    } else {
+      logs.push('该账号今日已多次受到上游频控，停止继续请求；次日定时计划会从未完成进度继续')
+    }
+  }
   try {
     const account = accountSecret(row)
     const platforms: PlatformData[] = []
@@ -158,7 +214,7 @@ async function executeTasks(row: AccountRow, runId: number) {
     if (dailySource && dailyAdId && !signedToday && (signedMask & (1 << (weekday - 1))) === 0 && row.last_sign_date !== shanghaiDay()) {
       update(10, '正在签到', gained)
       const planned = dailyReward(dailySource.data, signedMask, weekday)
-      const rsp = await sendWithSingleRateLimitRetry(
+      const rsp = await sendWithAdaptiveRateLimit(
         () => upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true),
         logs,
         '每日签到'
@@ -171,27 +227,26 @@ async function executeTasks(row: AccountRow, runId: number) {
       } else {
         if (rsp?.code === -99) setLoginValidity(accountId, dailySource.useApp ? 'app' : 'user', false)
         logs.push(`每日签到失败：${rsp?.msg || rsp?.code}`)
+        if (rsp?.code === -98) enterAccountCooldown('每日签到')
       }
     } else if (dailySource) logs.push('每日签到：今日已完成')
     else logs.push('每日签到：当前任务列表未返回签到任务')
-    const work = mergedMissionList(platforms)
+    const work = rateLimitedUntil ? [] : mergedMissionList(platforms)
     const totalRounds = work.reduce((sum, item) => sum + Math.max(0, item.total - item.completed), 0)
     let finishedRounds = 0
-    for (let index = 0; index < work.length; index++) {
+    missionLoop: for (let index = 0; index < work.length; index++) {
       const item = work[index]
       for (let round = item.completed + 1; round <= item.total; round++) {
-        if (Date.now() >= deadline) throw new Error('任务执行已达到 45 分钟安全上限')
+        if (Date.now() >= deadline) throw new Error('任务执行已达到安全时限')
         const label = `${item.platform} · ${item.name}（${round}/${item.total}）`
         update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label, gained)
-        // v1.3.10 deliberately waits before every normal mission, including the
-        // first one when daily sign-in is already complete. This prevents a
-        // mission-list/sign-in burst while avoiding an unnecessary 30-second
-        // wait after the final mission before balance verification.
-        if (!upstream.demo) await wait(missionGapMs)
-        const rsp = await sendWithSingleRateLimitRetry(
+        // v1.3.10 waits before every normal mission. Server deployments need a
+        // stricter global gate because multiple accounts share one egress IP.
+        const rsp = await sendWithAdaptiveRateLimit(
           () => upstream.sendScore(account, item.refId, item.score, item.useApp),
           logs,
-          label
+          label,
+          upstream.demo ? 0 : missionGapMs
         )
         finishedRounds++
         if (rsp?.code === 0) {
@@ -202,8 +257,8 @@ async function executeTasks(row: AccountRow, runId: number) {
           logs.push(`${label}失败：${rsp?.msg || rsp?.code}`)
         }
         if (rsp?.code === -98) {
-          logs.push(`${item.platform} · ${item.name}仍受频控，跳过该任务剩余次数`)
-          break
+          enterAccountCooldown(`${item.platform} · ${item.name}`)
+          break missionLoop
         }
       }
     }
@@ -230,14 +285,23 @@ async function executeTasks(row: AccountRow, runId: number) {
         catch (error) { logs.push(`积分流水同步待重试：${String((error as Error).message)}`) }
       }
       logs.push(`已核验，本次增加 ${verifiedGained} 分`)
-      db.prepare(`UPDATE task_runs SET status='success',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=?`).run(verifiedGained, '执行完成，积分已核验', JSON.stringify(logs), now, runId)
+      if (rateLimitedUntil > now) {
+        db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=?`)
+          .run(verifiedGained, '部分任务受频控，积分已核验，等待冷却后续跑', JSON.stringify(logs), now, runId)
+      } else {
+        db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
+        db.prepare(`UPDATE task_runs SET status='success',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=?`).run(verifiedGained, '执行完成，积分已核验', JSON.stringify(logs), now, runId)
+      }
     } else {
       const current = getAccountById(accountId)
       if (!current?.last_score_sync || shanghaiDay(current.last_score_sync) !== shanghaiDay(now)) {
         db.prepare('UPDATE accounts SET today_gained=0,updated_at=? WHERE id=?').run(now, accountId)
       }
-      logs.push(`执行完成，核验待确认${gained > 0 ? `；任务响应预计 +${gained} 分` : ''}`)
-      db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=0,message=?,log=?,finished_at=? WHERE id=?`).run('执行完成，核验待确认', JSON.stringify(logs), now, runId)
+      const pendingMessage = rateLimitedUntil > now
+        ? '部分任务受频控，等待冷却后续跑；积分核验待确认'
+        : '执行完成，核验待确认'
+      logs.push(`${pendingMessage}${gained > 0 ? `；任务响应预计 +${gained} 分` : ''}`)
+      db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=0,message=?,log=?,finished_at=? WHERE id=?`).run(pendingMessage, JSON.stringify(logs), now, runId)
     }
   } catch (error) {
     logs.push((error as Error).message)
@@ -247,8 +311,9 @@ async function executeTasks(row: AccountRow, runId: number) {
 }
 
 function taskConcurrency() {
-  const configuredConcurrency = Number.parseInt(process.env.TASK_CONCURRENCY || '2', 10)
-  return Number.isFinite(configuredConcurrency) ? Math.min(8, Math.max(1, configuredConcurrency)) : 2
+  // All managed accounts share the server's public egress IP. Keep complete
+  // account runs serial even if an older environment requests concurrency.
+  return 1
 }
 
 async function runScheduledAccounts(accounts: AccountRow[], concurrency: number, source: TaskSource) {
@@ -272,7 +337,7 @@ async function runScheduledAccounts(accounts: AccountRow[], concurrency: number,
 }
 
 /**
- * 运行所有符合条件的账号。账号间按 TASK_CONCURRENCY 有界并行，每个账号内部仍严格串行。
+ * 运行所有符合条件的账号。整批账号严格串行，每个账号内部也严格串行。
  * 同一进程最多允许一个批次，防止“立即运行”和定时触发重叠。
  */
 export function runAllTasks(source: TaskSource = 'manual'): Promise<TaskBatchResult> {
@@ -291,6 +356,29 @@ export function runAllTasks(source: TaskSource = 'manual'): Promise<TaskBatchRes
   })()
   batchPromise = promise
   return promise
+}
+
+async function resumeCooledAccounts() {
+  if (!schedulerStarted || !getTaskSchedule().enabled || batchPromise || active.size > 0) return
+  const now = Date.now()
+  const today = shanghaiDay(now)
+  const ids = new Set((db.prepare(`SELECT account_id FROM task_rate_cooldowns
+    WHERE retry_after<=? AND resume_day=? AND resume_count<=?
+    ORDER BY retry_after,account_id`).all(now, today, maxAutomaticResumesPerDay) as Array<{ account_id: number }>).map(row => row.account_id))
+  if (!ids.size) return
+  const accounts = allAccounts().filter(account => ids.has(account.id) && account.enabled && account.auto_tasks && account.auth_until > now)
+  if (!accounts.length) return
+  const startedAt = Date.now()
+  const promise = (async () => {
+    try {
+      const result = await runScheduledAccounts(accounts, 1, 'recovery')
+      return { source: 'recovery' as const, eligible: accounts.length, ...result, startedAt, finishedAt: Date.now() }
+    } finally {
+      batchPromise = null
+    }
+  })()
+  batchPromise = promise
+  await promise
 }
 
 export function getTaskSchedule(): TaskSchedule {
@@ -326,17 +414,31 @@ function rebuildScheduler() {
 }
 
 export function startScheduler() {
+  if (schedulerStarted) return {
+    get expression() { return getTaskSchedule().cron },
+    get enabled() { return getTaskSchedule().enabled },
+    stop: stopScheduler
+  }
   schedulerStarted = true
   rebuildScheduler()
+  cooldownRecoveryTimer = setInterval(() => {
+    void resumeCooledAccounts().catch(error => console.error('score cooldown recovery failed', error))
+  }, 5 * 60_000)
+  cooldownRecoveryTimer.unref()
+  void resumeCooledAccounts().catch(error => console.error('initial score cooldown recovery failed', error))
   return {
     get expression() { return getTaskSchedule().cron },
     get enabled() { return getTaskSchedule().enabled },
-    stop: () => {
-      schedulerStarted = false
-      schedulerTask?.destroy()
-      schedulerTask = null
-    }
+    stop: stopScheduler
   }
+}
+
+function stopScheduler() {
+  schedulerStarted = false
+  schedulerTask?.destroy()
+  schedulerTask = null
+  if (cooldownRecoveryTimer) clearInterval(cooldownRecoveryTimer)
+  cooldownRecoveryTimer = null
 }
 
 export function activeTaskIds() { return new Set(active) }
