@@ -109,6 +109,10 @@ const userAllowExpired = (req: AuthRequest, res: Response, next: NextFunction) =
 const accountFor = (req: AuthRequest) => accountSecret(getAccountById(req.auth!.accountId!)!)
 const activeWaterStatuses = "'starting','running','stopping','reconciling'"
 const blockingWaterStatuses = "'starting','running','stopping','reconciling','settlement_pending'"
+// The device is already idle in settlement_pending; only the upstream bill is
+// late. Bills are keyed by id in the ledger, so the regular sync still imports
+// a late bill after the session has been finished locally.
+const settlementTimeoutMs = Math.min(600, Math.max(30, Number.parseInt(process.env.WATER_SETTLEMENT_TIMEOUT_SECONDS || '60', 10) || 60)) * 1000
 
 function businessOperationBlocker(accountId: number) {
   if (db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND status IN (${blockingWaterStatuses})`).get(accountId)) return '取水或账单核验'
@@ -486,7 +490,13 @@ async function reconcileWaterSession(sessionId: number) {
       if (!row || !['reconciling', 'settlement_pending'].includes(row.status)) return null
     }
 
-    const settlement = await findSettlementForSession(row.account_id, row.id)
+    let settlement: Awaited<ReturnType<typeof findSettlementForSession>> = null
+    try {
+      settlement = await findSettlementForSession(row.account_id, row.id)
+    } catch (error) {
+      if (row.status !== 'settlement_pending') throw error
+      console.error('water settlement lookup failed', error)
+    }
     if (settlement) {
       const now = Date.now()
       const changed = db.prepare(`UPDATE water_sessions SET status='finished',finished_at=?,result=? WHERE id=? AND status IN ('reconciling','settlement_pending')`).run(now, mergeWaterResult(row, settlement), row.id)
@@ -510,6 +520,16 @@ async function reconcileWaterSession(sessionId: number) {
     const settlementSince = Number(result.stopRequestedAt || result.stopAcceptedAt || result.stoppedDetectedAt || 0)
     if (row.status === 'reconciling' && !result.uncertainStart && status?.available && settlementSince > 0) {
       db.prepare(`UPDATE water_sessions SET status='settlement_pending',result=? WHERE id=? AND status='reconciling'`).run(mergeWaterResult(row, { pendingSettlement: true, deviceReleasedAt: Date.now() }), row.id)
+    }
+    if (row.status === 'settlement_pending') {
+      const releasedAt = Number(result.deviceReleasedAt || settlementSince || row.started_at)
+      if (Date.now() - releasedAt >= settlementTimeoutMs) {
+        db.prepare(`UPDATE water_sessions SET status='finished',finished_at=?,result=? WHERE id=? AND status='settlement_pending'`).run(Date.now(), mergeWaterResult(row, {
+          pendingSettlement: false,
+          settlementTimedOut: true,
+          message: '官方账单暂未返回，本次取水已在本地结束；账单到达后会自动计入消费统计'
+        }), row.id)
+      }
     }
     return null
   } finally {
@@ -543,9 +563,10 @@ async function scanWaterSessions() {
   try {
   const now = Date.now()
   // Active sessions must keep polling even when a user takes water for longer than
-  // ten minutes. Delayed settlements are cheaper to recheck once per minute.
+  // ten minutes. Delayed settlements end after settlementTimeoutMs, so a 10 s
+  // recheck stays cheap while letting the timeout fire close to its deadline.
   const rows = db.prepare(`SELECT id FROM water_sessions WHERE status IN (${activeWaterStatuses})`).all() as Array<{ id: number }>
-  if (now - pendingSettlementScanAt >= 60_000) {
+  if (now - pendingSettlementScanAt >= 10_000) {
     pendingSettlementScanAt = now
     const count = Number((db.prepare(`SELECT COUNT(*) n FROM water_sessions WHERE status='settlement_pending'`).get() as { n: number }).n)
     if (count) {

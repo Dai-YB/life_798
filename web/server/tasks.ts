@@ -28,7 +28,7 @@ function boundedSeconds(name: string, fallback: number, minimum: number, maximum
   return (Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, parsed)) : fallback) * 1000
 }
 
-const missionGapMs = boundedSeconds('SCORE_TASK_GAP_SECONDS', 90, 30, 300)
+const missionGapMs = boundedSeconds('SCORE_TASK_GAP_SECONDS', 60, 30, 300)
 const rateLimitRetryMs = boundedMinutes('SCORE_RATE_LIMIT_RETRY_MINUTES', 10, 1, 60)
 const rateLimitFinalRetryMs = boundedMinutes('SCORE_RATE_LIMIT_FINAL_RETRY_MINUTES', 30, 5, 120)
 const accountCooldownMs = boundedMinutes('SCORE_ACCOUNT_COOLDOWN_MINUTES', 60, 15, 360)

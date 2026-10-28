@@ -12,7 +12,7 @@ type LoginState = 'missing'|'unknown'|'valid'|'expired'
 type Account = { id:number; phone:string; name:string; hasAccessCode:boolean; mustChangeAccessCode?:boolean; pendingWater?:boolean; pendingExchange?:boolean; authUntil:number; enabled:boolean; autoTasks:boolean; autoDeduct:boolean; availableScore:number; walletBalance:number; todayGained:number; lastScoreSync:number|null; userLogin:boolean; appLogin:boolean; userLoginState:LoginState; appLoginState:LoginState }
 type Device = { id:number; deviceId:string; officialName:string; alias:string; isDefault:number }
 type TaskRun = { id:number; status:string; progress:number; gained:number; message:string; log:string[]; started_at:number; finished_at?:number }
-type WaterResult = { amount?:number; score?:number; waterMl?:number; billId?:string; estimatedWater?:boolean; message?:string }
+type WaterResult = { amount?:number; score?:number; waterMl?:number; billId?:string; estimatedWater?:boolean; message?:string; settlementTimedOut?:boolean }
 type WaterSession = { id:number; device_id:string; status:string; started_at:number; finished_at?:number|null; result:WaterResult&{uncertainStart?:boolean}; canStop?:boolean }
 type ScoreExchangeReminder = { pending:boolean; cycle:number; availableScore:number; minimumScore:number }
 type Dashboard = { account:Account; devices:Device[]; usage:{today:{amount:number;water:number};month:{amount:number;water:number};year:{amount:number;water:number}}; running?:WaterSession; latestWater?:WaterSession|null; scoreExchangeReminder?:ScoreExchangeReminder|null; demo:boolean }
@@ -93,9 +93,10 @@ function Portal({initialAccount,onLogout}:{initialAccount:Account;onLogout:()=>v
     if(runningId){observedWaterId.current=runningId;return}
     const observed=observedWaterId.current
     if(!observed||latestWaterId!==observed)return
-    if(latestWaterStatus==='finished'){notifyWaterSettlement(observed,latestWaterResult||{});observedWaterId.current=null}
+    if(latestWaterStatus==='finished'&&latestWaterResult?.settlementTimedOut){setToast(latestWaterResult.message||'官方账单暂未返回，本次取水已在本地结束');observedWaterId.current=null}
+    else if(latestWaterStatus==='finished'){notifyWaterSettlement(observed,latestWaterResult||{});observedWaterId.current=null}
     else if(latestWaterStatus==='failed'){setToast(latestWaterResult?.message||'取水启动未成功，请检查设备状态');observedWaterId.current=null}
-  },[runningId,latestWaterId,latestWaterStatus,latestWaterResult?.amount,latestWaterResult?.waterMl,latestWaterResult?.score,latestWaterResult?.message,notifyWaterSettlement])
+  },[runningId,latestWaterId,latestWaterStatus,latestWaterResult?.amount,latestWaterResult?.waterMl,latestWaterResult?.score,latestWaterResult?.message,latestWaterResult?.settlementTimedOut,notifyWaterSettlement])
   const logout=async()=>{await api('/auth/logout',{method:'POST'}).catch(()=>{});onLogout()}
   const account=data?.account||initialAccount
   return <div className="app-shell">
