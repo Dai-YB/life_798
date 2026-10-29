@@ -16,6 +16,8 @@ type ScheduledTask = ReturnType<typeof cron.schedule>
 let schedulerTask: ScheduledTask | null = null
 let schedulerStarted = false
 let batchPromise: Promise<TaskBatchResult> | null = null
+let batchSource: TaskSource | null = null
+let scheduleDeferred = false
 let cooldownRecoveryTimer: NodeJS.Timeout | null = null
 
 function boundedMinutes(name: string, fallback: number, minimum: number, maximum: number) {
@@ -173,6 +175,14 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
   let pauseRequested = false
   let pauseLogged = false
   const deadline = Date.now() + taskDeadlineMs
+  // useApp flags of platforms whose token upstream rejected (-99) during this run.
+  const expiredPlatforms = new Set<boolean>()
+  const markPlatformExpired = (useApp: boolean) => {
+    setLoginValidity(accountId, useApp ? 'app' : 'user', false)
+    if (expiredPlatforms.has(useApp)) return
+    expiredPlatforms.add(useApp)
+    logs.push(`${useApp ? '用水端' : '积分端'}登录已失效，跳过该端剩余任务，请重新验证`)
+  }
   const isPauseRequested = () => pauseController.signal.aborted || forceController.signal.aborted || !!(db.prepare('SELECT pause_requested FROM task_runs WHERE id=?').get(runId) as { pause_requested: number } | undefined)?.pause_requested
   const notePause = () => {
     if (!pauseLogged) logs.push('管理员已请求暂停；停止后续领取，并核验已经提交的结果')
@@ -256,8 +266,8 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
         planned.rewards.forEach((reward: any) => logs.push(`连签奖励 +${reward.score} 分${reward.description ? `（${reward.description}）` : ''}`))
         db.prepare('UPDATE accounts SET last_sign_date=? WHERE id=?').run(shanghaiDay(), accountId)
       } else {
-        if (rsp?.code === -99) setLoginValidity(accountId, dailySource.useApp ? 'app' : 'user', false)
         logs.push(`每日签到失败：${rsp?.msg || rsp?.code}`)
+        if (rsp?.code === -99) markPlatformExpired(dailySource.useApp)
         if (rsp?.code === -98) enterAccountCooldown('每日签到')
       }
       if (isPauseRequested()) notePause()
@@ -273,6 +283,7 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
           notePause()
           break missionLoop
         }
+        if (expiredPlatforms.has(item.useApp)) break
         if (Date.now() >= deadline) throw new Error('任务执行已达到安全时限')
         const label = `${item.platform} · ${item.name}（${round}/${item.total}）`
         update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label, gained)
@@ -299,8 +310,8 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
           gained += item.score
           logs.push(`${label}请求成功，预计 +${item.score} 分`)
         } else {
-          if (rsp?.code === -99) setLoginValidity(accountId, item.useApp ? 'app' : 'user', false)
           logs.push(`${label}失败：${rsp?.msg || rsp?.code}`)
+          if (rsp?.code === -99) markPlatformExpired(item.useApp)
         }
         if (rsp?.code === -98) enterAccountCooldown(`${item.platform} · ${item.name}`)
         if (isPauseRequested()) notePause()
@@ -419,13 +430,26 @@ function taskConcurrency() {
   return 1
 }
 
-async function runScheduledAccounts(accounts: AccountRow[], concurrency: number, source: TaskSource) {
+async function waitForIdleTaskSlot() {
+  // A single admin run holds the only task slot; wait for it instead of
+  // failing every remaining batch account with "another account is running".
+  while (active.size > 0) await new Promise(resolve => setTimeout(resolve, 2_000))
+}
+
+async function runScheduledAccounts(accounts: AccountRow[], concurrency: number, source: TaskSource, startedAt: number) {
   let cursor = 0
   let completed = 0
   let failed = 0
   const worker = async () => {
     while (cursor < accounts.length) {
       const account = accounts[cursor++]
+      await waitForIdleTaskSlot()
+      // A run the admin started, paused or stopped while this batch waited
+      // already handled the account; re-running it would undo a pause.
+      if (db.prepare('SELECT 1 FROM task_runs WHERE account_id=? AND finished_at>=?').get(account.id, startedAt)) {
+        completed++
+        continue
+      }
       try {
         const result = await runTasks(account.id, source) as { status?: string } | undefined
         if (result?.status === 'failed') failed++
@@ -451,13 +475,15 @@ export function runAllTasks(source: TaskSource = 'manual'): Promise<TaskBatchRes
   ))
   const promise = (async () => {
     try {
-      const result = await runScheduledAccounts(accounts, taskConcurrency(), source)
+      const result = await runScheduledAccounts(accounts, taskConcurrency(), source, startedAt)
       return { source, eligible: accounts.length, ...result, startedAt, finishedAt: Date.now() }
     } finally {
       batchPromise = null
+      batchSource = null
     }
   })()
   batchPromise = promise
+  batchSource = source
   return promise
 }
 
@@ -474,14 +500,29 @@ async function resumeCooledAccounts() {
   const startedAt = Date.now()
   const promise = (async () => {
     try {
-      const result = await runScheduledAccounts(accounts, 1, 'recovery')
+      const result = await runScheduledAccounts(accounts, 1, 'recovery', startedAt)
       return { source: 'recovery' as const, eligible: accounts.length, ...result, startedAt, finishedAt: Date.now() }
     } finally {
       batchPromise = null
+      batchSource = null
+      if (scheduleDeferred) {
+        scheduleDeferred = false
+        setTimeout(runDeferredSchedule, 0).unref()
+      }
     }
   })()
   batchPromise = promise
+  batchSource = 'recovery'
   await promise
+}
+
+function runDeferredSchedule() {
+  try {
+    if (!schedulerStarted || !getTaskSchedule().enabled) return
+    void runAllTasks('schedule').catch(error => console.error('deferred scheduled task batch failed', error))
+  } catch (error) {
+    console.warn('deferred scheduled task batch skipped', (error as Error).message)
+  }
 }
 
 export function getTaskSchedule(): TaskSchedule {
@@ -508,6 +549,13 @@ function rebuildScheduler() {
   const schedule = getTaskSchedule()
   if (!schedule.enabled) return
   schedulerTask = cron.schedule(schedule.cron, () => {
+    if (batchPromise && batchSource === 'recovery') {
+      // The recovery batch only covers cooled-down accounts; run the full daily
+      // plan right after it instead of losing it for every other account.
+      scheduleDeferred = true
+      console.warn('scheduled task batch deferred until the cooldown recovery batch finishes')
+      return
+    }
     try {
       void runAllTasks('schedule').catch(error => console.error('scheduled task batch failed', error))
     } catch (error) {
