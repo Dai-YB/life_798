@@ -1,21 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { createContext, useContext, useCallback, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { BrowserQRCodeReader, IScannerControls } from '@zxing/browser'
 import {
-  Activity, BadgeCheck, Bell, CalendarClock, ChevronRight, CircleAlert, CircleCheck, Droplets, Eye, EyeOff, Gauge,
+  Activity, BadgeCheck, Bell, CalendarClock, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Droplets, Eye, EyeOff, Gauge,
   History, KeyRound, LoaderCircle, LogOut, Pause, Pencil, Play, Plus, QrCode, RefreshCw, RotateCcw, ScanLine,
   ShieldCheck, Smartphone, Sparkles, Square, Star, Trash2, UserRoundCog, WalletCards, X
 } from 'lucide-react'
 import './styles.css'
 
 type LoginState = 'missing'|'unknown'|'valid'|'expired'
-type Account = { id:number; phone:string; name:string; hasAccessCode:boolean; mustChangeAccessCode?:boolean; pendingWater?:boolean; pendingExchange?:boolean; authUntil:number; enabled:boolean; autoTasks:boolean; autoDeduct:boolean; availableScore:number; walletBalance:number; todayGained:number; lastScoreSync:number|null; userLogin:boolean; appLogin:boolean; userLoginState:LoginState; appLoginState:LoginState }
+type Account = { id:number; phone:string; name:string; hasAccessCode:boolean; mustChangeAccessCode?:boolean; pendingWater?:boolean; pendingExchange?:boolean; authUntil:number; activeWaterCount?:number; enabled:boolean; autoTasks:boolean; autoDeduct:boolean; availableScore:number; walletBalance:number; todayGained:number; lastScoreSync:number|null; userLogin:boolean; appLogin:boolean; userLoginState:LoginState; appLoginState:LoginState }
 type Device = { id:number; deviceId:string; officialName:string; alias:string; isDefault:number }
 type TaskRun = { id:number; status:string; progress:number; gained:number; message:string; log:string[]; started_at:number; finished_at?:number }
 type WaterResult = { amount?:number; score?:number; waterMl?:number; billId?:string; estimatedWater?:boolean; message?:string; settlementTimedOut?:boolean }
-type WaterSession = { id:number; device_id:string; status:string; started_at:number; finished_at?:number|null; result:WaterResult&{uncertainStart?:boolean}; canStop?:boolean }
+type WaterSession = { id:number; device_id:string; status:string; started_at:number; finished_at?:number|null; result:WaterResult&{uncertainStart?:boolean}; canStop?:boolean; canRestart?:boolean }
 type ScoreExchangeReminder = { pending:boolean; cycle:number; availableScore:number; minimumScore:number }
-type Dashboard = { account:Account; devices:Device[]; usage:{today:{amount:number;water:number};month:{amount:number;water:number};year:{amount:number;water:number}}; running?:WaterSession; latestWater?:WaterSession|null; scoreExchangeReminder?:ScoreExchangeReminder|null; demo:boolean }
+type Dashboard = { account:Account; devices:Device[]; usage:{today:{amount:number;water:number};month:{amount:number;water:number};year:{amount:number;water:number}}; runningSessions:WaterSession[]; recentWater:WaterSession[]; running?:WaterSession; latestWater?:WaterSession|null; scoreExchangeReminder?:ScoreExchangeReminder|null; demo:boolean }
 type LedgerItem = { id:number; kind:'water'|'score'; title:string; amount_yuan:number; score_change:number; water_ml:number|null; occurred_at:number; details:Record<string,unknown> }
 type AdminTaskRun = TaskRun&{ account_id:number; accountName?:string; accountPhone?:string; pause_requested?:number }
 type SmsTarget = { phone?:string; platform?:'main'|'app' }
@@ -29,6 +29,11 @@ async function api<T=any>(path:string, options:RequestInit={}) {
     throw error
   }
   return data as T
+}
+const AccountContext=createContext<number|null>(null)
+function useAccountApi(){
+  const accountId=useContext(AccountContext)
+  return useCallback(<T=any,>(path:string,options:RequestInit={})=>api<T>(path,{...options,headers:{...options.headers,...(accountId?{'X-Account-Id':String(accountId)}:{})}}),[accountId])
 }
 const money=(value:number)=>`¥${Number(value||0).toFixed(2)}`
 const date=(value:number)=>new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(value)
@@ -51,14 +56,15 @@ function PasswordField({value,onChange,ariaLabel='显示密码',...props}:{value
   return <div className="password-input-wrap"><input {...props} type={visible?'text':'password'} value={value} onChange={onChange}/><button type="button" aria-label={visible?'隐藏密码':ariaLabel} title={visible?'隐藏密码':ariaLabel} onClick={()=>setVisible(current=>!current)}>{visible?<EyeOff/>:<Eye/>}</button></div>
 }
 
-function Login({onLogin}:{onLogin:(account:Account)=>void}){
+function Login({onLogin,onCancel}:{onLogin:(account:Account)=>void;onCancel?:()=>void}){
   const [phone,setPhone]=useState(''),[code,setCode]=useState(''),[error,setError]=useState(''),[loading,setLoading]=useState(false)
   const submit=async(e:React.FormEvent)=>{e.preventDefault();setLoading(true);setError('');try{const data=await api<{account:Account}>('/auth/login',{method:'POST',body:JSON.stringify({phone,code})});onLogin(data.account)}catch(e){setError((e as Error).message)}finally{setLoading(false)}}
-  return <main className="login-page">
+  return <main className={onCancel?"login-page add-account-page":"login-page"}>
+    {onCancel&&<button className="back-link" onClick={onCancel}>← 返回已登录账号</button>}
     <div className="login-brand"><div className="brand-mark"><Droplets/></div><div><h1>生活 798</h1><p>取水与账单服务</p></div></div>
     <section className="login-card">
       <div className="eyebrow"><ShieldCheck size={16}/> 安全访问</div>
-      <h2>手机号登录</h2><p className="muted">登录后台已授权的手机号，7 天内访问会自动续期。</p>
+      <h2>{onCancel?'登录另一个账号':'手机号登录'}</h2><p className="muted">{onCancel?'登录后可以随时切换，其他账号会保持登录。':'登录后台已授权的手机号，7 天内访问会自动续期。'}</p>
       <form onSubmit={submit}>
         <label>手机号<input inputMode="numeric" autoComplete="tel" value={phone} onChange={e=>setPhone(e.target.value.replace(/\D/g,'').slice(0,11))} placeholder="请输入手机号"/></label>
         <label>访问口令<PasswordField autoComplete="current-password" value={code} onChange={e=>setCode(e.target.value)} placeholder="请输入访问口令"/></label>
@@ -72,45 +78,59 @@ function Login({onLogin}:{onLogin:(account:Account)=>void}){
 
 function App(){
   const isAdminPath=()=>location.pathname.replace(/\/+$/,'')==='/life798'
-  const [account,setAccount]=useState<Account|null>(null),[role,setRole]=useState<'user'|'admin'|null>(null),[checking,setChecking]=useState(true),[adminMode,setAdminMode]=useState(isAdminPath)
-  useEffect(()=>{api<any>('/auth/me').then(x=>{setRole(x.role);if(x.account)setAccount(x.account)}).catch(()=>{}).finally(()=>setChecking(false))},[])
+  const [account,setAccount]=useState<Account|null>(null),[accounts,setAccounts]=useState<Account[]>([]),[role,setRole]=useState<'user'|'admin'|null>(null),[checking,setChecking]=useState(true),[adminMode,setAdminMode]=useState(isAdminPath)
+  const [choosing,setChoosing]=useState(false),[adding,setAdding]=useState(false),[switching,setSwitching]=useState(false),[error,setError]=useState('')
+  const apply=useCallback((next:{account?:Account|null;accounts?:Account[];role?:'user'|'admin'})=>{setAccount(next.account||null);setAccounts(next.accounts||[]);setRole(next.role||(next.account?'user':null));if(next.account)sessionStorage.setItem('life798:active-account',String(next.account.id));else sessionStorage.removeItem('life798:active-account')},[])
+  const refreshAuth=useCallback(async()=>{try{apply(await api('/auth/me'))}catch{apply({})}},[apply])
+  useEffect(()=>{void(async()=>{try{const stored=!isAdminPath()?sessionStorage.getItem('life798:active-account'):null;try{apply(await api('/auth/me',{headers:stored?{'X-Account-Id':stored}:{}}))}catch{await refreshAuth()}}finally{setChecking(false)}})()},[apply,refreshAuth])
   useEffect(()=>{const fn=()=>setAdminMode(isAdminPath());addEventListener('popstate',fn);return()=>removeEventListener('popstate',fn)},[])
+  const loggedIn=async(next:Account)=>{setAdding(false);setChoosing(false);apply({account:next,accounts});await refreshAuth()}
+  const choose=async(next:Account)=>{if(switching)return;setSwitching(true);setError('');try{apply(await api('/auth/switch',{method:'POST',headers:account?{'X-Account-Id':String(account.id)}:{},body:JSON.stringify({accountId:next.id})}));setChoosing(false)}catch(e){setError((e as Error).message)}finally{setSwitching(false)}}
+  const logout=async(scope:'current'|'all')=>{const result=await api<any>('/auth/logout',{method:'POST',body:JSON.stringify({scope,accountId:account?.id})});apply(result);setChoosing(false)}
+  const openAccounts=()=>{setChoosing(true);setError('');void api<any>('/auth/accounts',{headers:account?{'X-Account-Id':String(account.id)}:{}}).then(result=>setAccounts(result.accounts)).catch(e=>setError(e.message))}
   if(checking)return <div className="splash"><div className="brand-mark"><Droplets/></div><LoaderCircle className="spin"/></div>
-  if(adminMode)return <Admin authenticated={role==='admin'} onAuthenticated={()=>setRole('admin')} onBack={()=>{setRole(null);history.pushState({},'', '/');setAdminMode(false)}}/>
-  if(!account)return <Login onLogin={a=>{setAccount(a);setRole('user')}}/>
-  return <Portal initialAccount={account} onLogout={()=>{setAccount(null);setRole(null)}}/>
+  if(adminMode)return <Admin authenticated={role==='admin'} onAuthenticated={()=>setRole('admin')} onBack={()=>{setRole(null);history.pushState({},'', '/');setAdminMode(false);void refreshAuth()}}/>
+  if(!account||adding)return <Login onLogin={loggedIn} onCancel={account?()=>setAdding(false):undefined}/>
+  return <AccountContext.Provider value={account.id}>
+    <Portal key={account.id} initialAccount={account} onSessionExpired={refreshAuth} onAccounts={openAccounts} onLogout={logout}/>
+    {choosing&&<div className="modal-backdrop"><section className="modal account-switcher" role="dialog" aria-modal="true" aria-labelledby="switch-account-title"><button className="modal-close" aria-label="关闭账号切换" disabled={switching} onClick={()=>setChoosing(false)}><X/></button><span className="eyebrow">我的账号</span><h2 id="switch-account-title">切换账号</h2><p className="muted">设备、积分、钱包和账单随账号一起切换。</p><div className="account-options">{accounts.map(item=><button key={item.id} className={'account-option '+(item.id===account.id?'selected':'')} disabled={switching} onClick={()=>void choose(item)}><span className="account-avatar">{item.name.slice(0,1)}</span><span><b>{item.name}</b><small>{mask(item.phone)}</small><small>{item.availableScore} 积分 · 钱包 {money(item.walletBalance)}</small>{!!item.activeWaterCount&&<small className="water-active-hint">{item.activeWaterCount} 个接水口正在运行</small>}</span>{item.id===account.id?<CircleCheck/>:<ChevronRight/>}</button>)}</div>{error&&<div className="inline-error">{error}</div>}<button className="ghost wide add-account-button" disabled={switching} onClick={()=>{setChoosing(false);setAdding(true)}}><Plus/>登录另一个账号</button>{switching&&<p className="helper"><LoaderCircle className="spin"/>正在切换账号</p>}</section></div>}
+  </AccountContext.Provider>
 }
 
-function Portal({initialAccount,onLogout}:{initialAccount:Account;onLogout:()=>void}){
+function Portal({initialAccount,onSessionExpired,onAccounts,onLogout}:{initialAccount:Account;onSessionExpired:()=>void;onAccounts:()=>void;onLogout:(scope:'current'|'all')=>Promise<void>}){
+  const api=useAccountApi()
+  const [logoutOpen,setLogoutOpen]=useState(false),[loggingOut,setLoggingOut]=useState(false)
+  const alive=useRef(true),loadGeneration=useRef(0)
+  useEffect(()=>{alive.current=true;return()=>{alive.current=false;loadGeneration.current++}},[])
   const [tab,setTab]=useState<'water'|'ledger'>('water'),[data,setData]=useState<Dashboard|null>(null),[toast,setToast]=useState(''),[busy,setBusy]=useState(false),[changingAccessCode,setChangingAccessCode]=useState(false),[scoreReminder,setScoreReminder]=useState<ScoreExchangeReminder|null>(null),[exchangePrompt,setExchangePrompt]=useState(0)
-  const observedWaterId=useRef<number|null>(null),notifiedWaterIds=useRef(new Set<number>()),notifiedScoreCycles=useRef(new Set<number>())
-  const load=useCallback(async(silent=false)=>{if(!silent)setBusy(true);try{const next=await api<Dashboard>('/dashboard');setData(next);const reminder=next.scoreExchangeReminder;if(reminder?.pending&&!notifiedScoreCycles.current.has(reminder.cycle)){notifiedScoreCycles.current.add(reminder.cycle);setScoreReminder(reminder);void api('/account/score-exchange-reminder/ack',{method:'POST',keepalive:true}).catch(()=>{})}}catch(e){if((e as Error&{status?:number}).status===401)onLogout();else setToast((e as Error).message)}finally{setBusy(false)}},[onLogout])
-  const notifyWaterSettlement=useCallback((sessionId:number,result:WaterResult)=>{if(!sessionId||notifiedWaterIds.current.has(sessionId))return;const amount=Number(result.amount),waterMl=Number(result.waterMl),score=Number(result.score||0);if(!Number.isFinite(amount)||!Number.isFinite(waterMl))return;notifiedWaterIds.current.add(sessionId);const detail=`本次消费 ${money(amount)}，估算水量 ${waterMl}ml${score>0?`，积分抵扣 ${score}`:''}`;setToast(`接水完成：${money(amount)} · 约 ${waterMl}ml${score>0?` · 抵扣 ${score} 积分`:''}`);if('Notification'in window&&Notification.permission==='granted')new Notification('接水已结束',{body:detail})},[])
-  const runningDeviceId=data?.running?.device_id||'',settlementPending=data?.latestWater?.status==='settlement_pending'
-  useEffect(()=>{if(changingAccessCode)return;void load();const id=setInterval(()=>void load(true),runningDeviceId||settlementPending?3000:15000);return()=>clearInterval(id)},[load,runningDeviceId,settlementPending,changingAccessCode])
-  const runningId=data?.running?.id,latestWaterId=data?.latestWater?.id,latestWaterStatus=data?.latestWater?.status,latestWaterResult=data?.latestWater?.result
+  const observedWaterIds=useRef(new Set<number>()),notifiedWaterIds=useRef(new Set<number>()),notifiedScoreCycles=useRef(new Set<number>())
+  const load=useCallback(async(silent=false)=>{if(!alive.current)return;const generation=++loadGeneration.current;if(!silent)setBusy(true);try{const next=await api<Dashboard>('/dashboard');if(!alive.current||generation!==loadGeneration.current)return;setData(next);const reminder=next.scoreExchangeReminder;if(reminder?.pending&&!notifiedScoreCycles.current.has(reminder.cycle)){notifiedScoreCycles.current.add(reminder.cycle);setScoreReminder(reminder);void api('/account/score-exchange-reminder/ack',{method:'POST',keepalive:true}).catch(()=>{})}}catch(e){if(!alive.current||generation!==loadGeneration.current)return;if((e as Error&{status?:number}).status===401)onSessionExpired();else setToast((e as Error).message)}finally{if(alive.current&&generation===loadGeneration.current)setBusy(false)}},[api,onSessionExpired])
+  const notifyWaterSettlement=useCallback((sessionId:number,result:WaterResult)=>{if(!alive.current||!sessionId||notifiedWaterIds.current.has(sessionId))return;const amount=Number(result.amount),waterMl=Number(result.waterMl),score=Number(result.score||0);if(!Number.isFinite(amount)||!Number.isFinite(waterMl))return;notifiedWaterIds.current.add(sessionId);const detail=`本次消费 ${money(amount)}，估算水量 ${waterMl}ml${score>0?`，积分抵扣 ${score}`:''}`;setToast(`接水完成：${money(amount)} · 约 ${waterMl}ml${score>0?` · 抵扣 ${score} 积分`:''}`);if('Notification'in window&&Notification.permission==='granted')new Notification('接水已结束',{body:detail})},[])
+  const waterBusy=!!data?.runningSessions.length||!!data?.recentWater.some(item=>item.status==='settlement_pending')
+  useEffect(()=>{if(changingAccessCode)return;void load();const id=setInterval(()=>void load(true),waterBusy?1500:15000);return()=>clearInterval(id)},[load,waterBusy,changingAccessCode])
   useEffect(()=>{
-    if(runningId){observedWaterId.current=runningId;return}
-    const observed=observedWaterId.current
-    if(!observed||latestWaterId!==observed)return
-    if(latestWaterStatus==='finished'&&latestWaterResult?.settlementTimedOut){setToast(latestWaterResult.message||'官方账单暂未返回，本次取水已在本地结束');observedWaterId.current=null}
-    else if(latestWaterStatus==='finished'){notifyWaterSettlement(observed,latestWaterResult||{});observedWaterId.current=null}
-    else if(latestWaterStatus==='failed'){setToast(latestWaterResult?.message||'取水启动未成功，请检查设备状态');observedWaterId.current=null}
-  },[runningId,latestWaterId,latestWaterStatus,latestWaterResult?.amount,latestWaterResult?.waterMl,latestWaterResult?.score,latestWaterResult?.message,latestWaterResult?.settlementTimedOut,notifyWaterSettlement])
-  const logout=async()=>{await api('/auth/logout',{method:'POST'}).catch(()=>{});onLogout()}
+    for(const session of data?.recentWater||[]){
+      if(['starting','running','stopping','reconciling','settlement_pending'].includes(session.status))observedWaterIds.current.add(session.id)
+      if(!observedWaterIds.current.has(session.id))continue
+      if(session.status==='finished'&&!session.result.settlementTimedOut){notifyWaterSettlement(session.id,session.result);observedWaterIds.current.delete(session.id)}
+      else if(session.status==='failed'){setToast(session.result.message||'接水口启动未成功，请检查设备状态');observedWaterIds.current.delete(session.id)}
+    }
+  },[data?.recentWater,notifyWaterSettlement])
+  const logout=async(scope:'current'|'all')=>{setLoggingOut(true);try{await onLogout(scope)}catch(e){setToast((e as Error).message)}finally{setLoggingOut(false)}}
   const account=data?.account||initialAccount
   return <div className="app-shell">
     <aside className="side-nav">
       <div className="side-brand"><div className="brand-mark small"><Droplets/></div><b>生活 798</b></div>
       <nav>{([['water',Droplets,'取水'],['ledger',History,'账单']] as const).map(([key,Icon,label])=><button key={key} className={tab===key?'active':''} onClick={()=>setTab(key)}><Icon/>{label}</button>)}</nav>
-      <button className="side-account" onClick={logout}><span><b>{account.name}</b><small>{mask(account.phone)}</small></span><LogOut/></button>
+      <button className="side-account" onClick={onAccounts}><span><b>{account.name}</b><small>{mask(account.phone)}</small></span><ChevronDown/></button>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div><p className="eyebrow">生活 798 · 控制台</p><h1>{tab==='water'?'取水中心':'账单'}</h1></div><div className="top-actions"><button className="icon-button" aria-label="刷新" onClick={()=>load()}><RefreshCw className={busy?'spin':''}/></button><button className="user-chip" onClick={logout}><span>{account.name.slice(0,1)}</span><div><b>{account.name}</b><small>{mask(account.phone)}</small></div><LogOut/></button></div></header>
-      {data&&tab==='water'&&<Water data={data} reload={load} notify={setToast} notifySettlement={notifyWaterSettlement}/>}
-      {data&&tab==='ledger'&&<Ledger account={data.account} exchangePrompt={exchangePrompt} reloadDashboard={load} notify={setToast} onAccessCodeChanged={onLogout} onChangingAccessCode={setChangingAccessCode}/>}
+      <header className="topbar"><div><p className="eyebrow">生活 798 · 控制台</p><h1>{tab==='water'?'取水中心':'账单'}</h1></div><div className="top-actions"><button className="icon-button" aria-label="刷新" onClick={()=>load()}><RefreshCw className={busy?'spin':''}/></button><button className="user-chip" onClick={onAccounts}><span>{account.name.slice(0,1)}</span><div><b>{account.name}</b><small>{mask(account.phone)}</small></div><ChevronDown/></button></div></header>
+      {data&&tab==='water'&&<Water data={data} onAccounts={onAccounts} reload={load} notify={setToast} notifySettlement={notifyWaterSettlement}/>}
+      {data&&tab==='ledger'&&<Ledger account={data.account} exchangePrompt={exchangePrompt} reloadDashboard={load} notify={setToast} onLogout={()=>setLogoutOpen(true)} onAccessCodeChanged={onSessionExpired} onChangingAccessCode={setChangingAccessCode}/>}
     </main>
     <nav className="bottom-nav">{([['water',Droplets,'取水'],['ledger',History,'账单']] as const).map(([key,Icon,label])=><button key={key} className={tab===key?'active':''} onClick={()=>setTab(key)}><Icon/><span>{label}</span></button>)}</nav>
+    {logoutOpen&&<div className="modal-backdrop"><section className="modal logout-modal" role="dialog" aria-modal="true" aria-labelledby="logout-title"><button className="modal-close" aria-label="取消退出" disabled={loggingOut} onClick={()=>setLogoutOpen(false)}><X/></button><span className="eyebrow">登录管理</span><h2 id="logout-title">退出登录</h2><p className="muted">当前账号：{account.name} · {mask(account.phone)}</p>{!!data?.runningSessions.length&&<p className="risk">当前账号仍有接水口运行，退出登录不会停止设备。</p>}<button className="ghost wide" disabled={loggingOut} onClick={()=>void logout('current')}><LogOut/>只退出当前账号</button><button className="danger wide" disabled={loggingOut} onClick={()=>void logout('all')}><LogOut/>退出本机全部账号</button></section></div>}
     {scoreReminder&&<ExchangeReadyNotice reminder={scoreReminder} onLater={()=>setScoreReminder(null)} onExchange={()=>{setScoreReminder(null);setTab('ledger');setExchangePrompt(value=>value+1)}}/>}
     {toast&&<Toast message={toast} onClose={()=>setToast('')}/>}
   </div>
@@ -122,30 +142,34 @@ function LoginStatusPill({state,label,compact=false}:{state:LoginState;label:str
   return <span className={'status-pill '+(valid?'ok':expired?'bad':'warn')}>{valid?<BadgeCheck/>:<CircleAlert/>}{label}{compact?'': '登录'}{text}</span>
 }
 
-function Water({data,reload,notify,notifySettlement}:{data:Dashboard;reload:(silent?:boolean)=>Promise<void>;notify:(v:string)=>void;notifySettlement:(sessionId:number,result:WaterResult)=>void}){
-  const [adding,setAdding]=useState(false),[active,setActive]=useState<string|null>(data.running?.device_id||null),[action,setAction]=useState(false)
-  useEffect(()=>setActive(data.running?.device_id||null),[data.running?.device_id])
-  const control=async(deviceId:string,stop=false)=>{setAction(true);try{const response=await api<any>(`/water/${stop?'stop':'start'}`,{method:'POST',body:JSON.stringify({deviceId})});if(stop){const settlement=response.result,pending=!!response.pendingSettlement||!!settlement?.pendingSettlement,hasResult=!pending&&settlement&&settlement.amount!==null&&settlement.amount!==undefined&&settlement.waterMl!==null&&settlement.waterMl!==undefined&&Number.isFinite(Number(settlement.amount))&&Number.isFinite(Number(settlement.waterMl));if(hasResult)notifySettlement(data.running?.id||response.sessionId,settlement);else notify(response.message||'设备已停止，账单正在后台核验');}else{notify(response.message||'设备已启动');if('Notification'in window&&Notification.permission==='default')void Notification.requestPermission()}setActive(stop?null:deviceId);await reload(true)}catch(e){notify((e as Error).message)}finally{setAction(false)}}
+function Water({data,onAccounts,reload,notify,notifySettlement}:{data:Dashboard;onAccounts:()=>void;reload:(silent?:boolean)=>Promise<void>;notify:(v:string)=>void;notifySettlement:(sessionId:number,result:WaterResult)=>void}){
+  const api=useAccountApi()
+  const [adding,setAdding]=useState(false),[actions,setActions]=useState<Record<string,boolean>>({}),[localSessions,setLocalSessions]=useState<Record<string,WaterSession|null>>({})
+  const inFlight=useRef(new Set<string>())
+  useEffect(()=>setLocalSessions({}),[data.runningSessions])
+  const sessions=new Map(data.runningSessions.map(session=>[session.device_id,session]))
+  for(const [id,session] of Object.entries(localSessions)){if(session)sessions.set(id,session);else sessions.delete(id)}
+  const control=async(deviceId:string,stop=false)=>{if(inFlight.current.has(deviceId))return;inFlight.current.add(deviceId);setActions(old=>({...old,[deviceId]:true}));try{const response=await api<any>(`/water/${stop?'stop':'start'}`,{method:'POST',body:JSON.stringify({deviceId,...(stop?{sessionId:sessions.get(deviceId)?.id}:{})})});if(stop){if(response.result)notifySettlement(response.sessionId,response.result);else notify(response.message||'设备已停止');setLocalSessions(old=>({...old,[deviceId]:null}))}else{setLocalSessions(old=>({...old,[deviceId]:{id:response.sessionId,device_id:deviceId,status:response.pending?'reconciling':'running',started_at:Date.now(),result:{uncertainStart:response.pending},canStop:true}}));notify(response.message||'设备已启动');if('Notification'in window&&Notification.permission==='default')void Notification.requestPermission()}await reload(true)}catch(e){notify((e as Error).message)}finally{inFlight.current.delete(deviceId);setActions(old=>({...old,[deviceId]:false}))}}
   const patch=async(id:string,payload:object)=>{try{await api('/devices/'+encodeURIComponent(id),{method:'PATCH',body:JSON.stringify(payload)});notify('设备设置已保存');await reload(true)}catch(e){notify((e as Error).message)}}
-  const remove=async(id:string)=>{if(active===id){notify('运行中的设备不能移除，请先停止取水');return}if(!confirm('确定移除这台设备吗？'))return;try{await api('/devices/'+encodeURIComponent(id),{method:'DELETE'});notify('设备已移除');await reload(true)}catch(e){notify((e as Error).message)}}
+  const remove=async(id:string)=>{if(sessions.has(id)){notify('运行中的设备不能移除，请先停止取水');return}if(!confirm('确定移除这台设备吗？'))return;try{await api('/devices/'+encodeURIComponent(id),{method:'DELETE'});notify('设备已移除');await reload(true)}catch(e){notify((e as Error).message)}}
   const sync=async()=>{try{const x=await api<any>('/devices/sync',{method:'POST'});notify(`已更新 ${x.count} 台已添加设备的名称`);await reload(true)}catch(e){notify((e as Error).message)}}
   return <div className="page-grid">
     {data.demo&&<div className="demo-banner"><Sparkles/>当前为演示模式。配置真实上游参数后将自动切换到正式接口。</div>}
     <section className="hero-card">
-      <div><span className="eyebrow">当前账号</span><h2>{data.account.name}</h2><p>{data.account.phone} · 授权至 {day(data.account.authUntil)}</p></div>
+      <div className="hero-account"><span className="eyebrow">当前账号</span><h2>{data.account.name}</h2><p>{data.account.phone} · 授权至 {day(data.account.authUntil)}</p><button className="ghost small-button account-switch-button" onClick={onAccounts}><UserRoundCog/>切换账号<ChevronDown/></button></div>
       <div className="hero-status"><LoginStatusPill state={data.account.appLoginState} label="用水"/><LoginStatusPill state={data.account.userLoginState} label="积分"/><StatusPill ok label="积分优先抵扣"/></div>
     </section>
     <div className="metrics three"><Metric icon={Gauge} label="今日消费" value={money(data.usage.today.amount)} sub={`约 ${data.usage.today.water||0} ml`}/><Metric icon={WalletCards} label="可用积分" value={String(data.account.availableScore)} sub={`约 ${money(data.account.availableScore/1000)}`}/><Metric icon={Sparkles} label="今日获得" value={`+${data.account.todayGained}`} sub="已核验积分变化"/></div>
     <section className="card span-2">
       <div className="section-head"><div><span className="eyebrow">设备控制</span><h2>取水设备</h2></div><div className="row"><button className="ghost small-button" onClick={sync}><RefreshCw/>同步名称</button><button className="primary small-button" onClick={()=>setAdding(true)}><Plus/>添加设备</button></div></div>
       {!data.devices.length?<Empty icon={Droplets} title="还没有设备" text="扫描设备二维码或手动输入编号后即可取水。"/>:<div className="device-list">{data.devices.map(device=>{
-        const name=device.alias||device.officialName||`设备 ${device.deviceId.slice(-6)}`,running=active===device.deviceId
-        const waterStatus=running?(data.running?.status||(action?'starting':'running')):''
-        const statusLabel=waterStatus==='starting'?'启动中':waterStatus==='running'?'运行中':waterStatus==='stopping'?'停止中':waterStatus==='reconciling'?'状态核验中':waterStatus==='settlement_pending'?'账单核验中':'处理中'
-        const canStop=waterStatus==='running'||!!data.running?.canStop
+        const name=device.alias||device.officialName||`设备 ${device.deviceId.slice(-6)}`,session=sessions.get(device.deviceId),running=!!session&&!session.canRestart,action=!!actions[device.deviceId]
+        const waterStatus=session?.status||''
+        const statusLabel=waterStatus==='starting'?'启动中':waterStatus==='running'?'运行中':waterStatus==='stopping'?'停止中':waterStatus==='reconciling'?(session?.result.uncertainStart?'确认启动中':'确认停止中'):waterStatus==='settlement_pending'?'已停止':'处理中'
+        const canStop=waterStatus==='running'||!!session?.canStop
         return <article className={'device-row '+(running?'running':'')} key={device.deviceId}>
           <div className="device-icon"><Droplets/></div><div className="device-info"><div><h3>{name}</h3>{device.isDefault?<span className="mini-tag"><Star/>默认</span>:null}{running?<span className="mini-tag live"><i/>{statusLabel}</span>:null}</div><p>{device.deviceId}</p></div>
-          <div className="device-actions">{running?<button className="danger" disabled={action||!canStop} onClick={()=>control(device.deviceId,true)}>{canStop?<Square/>:<LoaderCircle className="spin"/>}{canStop?'停止':statusLabel}</button>:<button className="primary" disabled={action||!!active} onClick={()=>control(device.deviceId)}><Play/>开始取水</button>}<button className="icon-button" title="设为默认" onClick={()=>patch(device.deviceId,{isDefault:true})}><Star/></button><button className="icon-button" title="设置别名" onClick={()=>{const alias=prompt('输入设备别名',device.alias||device.officialName);if(alias!==null)void patch(device.deviceId,{alias})}}><Pencil/></button><button className="icon-button danger-text" disabled={running} title={running?'请先等待当前取水流程结束':'移除'} onClick={()=>remove(device.deviceId)}><Trash2/></button></div>
+          <div className="device-actions">{running?<button className="danger" disabled={action||!canStop} onClick={()=>control(device.deviceId,true)}>{canStop?<Square/>:<LoaderCircle className="spin"/>}{action?'正在停止':canStop?'停止':statusLabel}</button>:<button className="primary" disabled={action} onClick={()=>control(device.deviceId)}>{action?<LoaderCircle className="spin"/>:<Play/>}{action?'正在启动':'开始取水'}</button>}<button className="icon-button" title="设为默认" onClick={()=>patch(device.deviceId,{isDefault:true})}><Star/></button><button className="icon-button" title="设置别名" onClick={()=>{const alias=prompt('输入设备别名',device.alias||device.officialName);if(alias!==null)void patch(device.deviceId,{alias})}}><Pencil/></button><button className="icon-button danger-text" disabled={running} title={running?'请先等待当前取水流程结束':'移除'} onClick={()=>remove(device.deviceId)}><Trash2/></button></div>
         </article>})}</div>}
       <p className="helper"><CircleAlert/>每次启动前都会向上游确认积分抵扣已开启；结束后以正式账单中的积分优惠为准通知消费与估算水量，剩余金额按钱包或免密支付结算。</p>
     </section>
@@ -159,6 +183,7 @@ function Period({label,amount,water}:{label:string;amount:number;water:number}){
 function Empty({icon:Icon,title,text}:{icon:any;title:string;text:string}){return <div className="empty"><div><Icon/></div><h3>{title}</h3><p>{text}</p></div>}
 
 function AddDevice({onClose,onSaved}:{onClose:()=>void;onSaved:()=>void}){
+  const api=useAccountApi()
   const [raw,setRaw]=useState(''),[alias,setAlias]=useState(''),[scanning,setScanning]=useState(false),[error,setError]=useState(''),video=useRef<HTMLVideoElement>(null),reader=useRef<BrowserQRCodeReader|null>(null),controls=useRef<IScannerControls|null>(null),startTimer=useRef<number|null>(null),scanRun=useRef(0),mounted=useRef(true)
   const stopCamera=useCallback((updateState=true)=>{
     scanRun.current+=1
@@ -206,6 +231,7 @@ function AddDevice({onClose,onSaved}:{onClose:()=>void;onSaved:()=>void}){
 }
 
 function AccessCodeChange({onClose,onDone}:{onClose:()=>void;onDone:()=>void}){
+  const api=useAccountApi()
   const [currentCode,setCurrentCode]=useState(''),[newCode,setNewCode]=useState(''),[confirmCode,setConfirmCode]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[done,setDone]=useState(false)
   const strong=newCode.length>=12&&newCode.length<=128&&/[a-z]/.test(newCode)&&/[A-Z]/.test(newCode)&&/\d/.test(newCode)&&/[^A-Za-z0-9]/.test(newCode)
   const matches=!!newCode&&newCode===confirmCode
@@ -216,7 +242,8 @@ function AccessCodeChange({onClose,onDone}:{onClose:()=>void;onDone:()=>void}){
   </section></div>
 }
 
-function Ledger({account,exchangePrompt,reloadDashboard,notify,onAccessCodeChanged,onChangingAccessCode}:{account:Account;exchangePrompt:number;reloadDashboard:(silent?:boolean)=>Promise<void>;notify:(v:string)=>void;onAccessCodeChanged:()=>void;onChangingAccessCode:(open:boolean)=>void}){
+function Ledger({account,exchangePrompt,reloadDashboard,notify,onLogout,onAccessCodeChanged,onChangingAccessCode}:{onLogout:()=>void;account:Account;exchangePrompt:number;reloadDashboard:(silent?:boolean)=>Promise<void>;notify:(v:string)=>void;onAccessCodeChanged:()=>void;onChangingAccessCode:(open:boolean)=>void}){
+  const api=useAccountApi()
   const [type,setType]=useState<'all'|'water'|'score'>('all'),[items,setItems]=useState<LedgerItem[]>([]),[page,setPage]=useState(0),[more,setMore]=useState(false),[loading,setLoading]=useState(false),[syncing,setSyncing]=useState(false),[changingCode,setChangingCode]=useState(false),[exchangeOpen,setExchangeOpen]=useState(false),initialSync=useRef(false),syncInFlight=useRef(false)
   const load=useCallback(async(next=0,append=false)=>{setLoading(true);try{const data=await api<any>(`/ledger?page=${next}${type==='all'?'':`&type=${type}`}`);setItems(old=>append?[...old,...data.items]:data.items);setPage(next);setMore(data.hasMore)}catch(e){notify(`本地记录读取失败：${(e as Error).message}`)}finally{setLoading(false)}},[type,notify])
   const sync=useCallback(async(manual=false)=>{if(syncInFlight.current)return;syncInFlight.current=true;setSyncing(true);try{const result=await api<any>('/account/sync',{method:'POST'});await load();await reloadDashboard(true);if(manual)notify(result.message||'账单与积分已同步')}catch(e){notify(`同步失败，已保留本地记录：${(e as Error).message}`)}finally{syncInFlight.current=false;setSyncing(false)}},[load,notify,reloadDashboard])
@@ -229,6 +256,7 @@ function Ledger({account,exchangePrompt,reloadDashboard,notify,onAccessCodeChang
       {more&&<button className="ghost wide" disabled={loading} onClick={()=>load(page+1,true)}>{loading?<LoaderCircle className="spin"/>:<Plus/>}加载更多</button>}
     </section>
     <section className="card span-all account-security-card"><div><span className="eyebrow"><ShieldCheck/> 账户安全</span><h2>访问口令</h2><p>修改后当前登录状态会失效，需要使用新口令重新登录。</p></div><button className="ghost" onClick={()=>{setChangingCode(true);onChangingAccessCode(true)}}><KeyRound/>修改口令</button></section>
+    <section className="card span-all logout-card"><div><span className="eyebrow">登录管理</span><h2>退出登录</h2><p>可只退出当前账号，或退出本机所有已登录账号。</p></div><button className="danger" onClick={onLogout}><LogOut/>退出登录</button></section>
     {exchangeOpen&&<ScoreExchange account={account} endpoint="/account/score-exchange" onClose={()=>setExchangeOpen(false)} onDone={async message=>{setExchangeOpen(false);notify(message);await load();await reloadDashboard(true)}}/>}
     {changingCode&&<AccessCodeChange onClose={()=>{setChangingCode(false);onChangingAccessCode(false)}} onDone={onAccessCodeChanged}/>}</div>
 }
@@ -264,6 +292,7 @@ function Admin({authenticated,onAuthenticated,onBack}:{authenticated:boolean;onA
 }
 
 function ScoreExchange({account,endpoint,releaseEndpoint,onClose,onDone}:{account:Account;endpoint:string;releaseEndpoint?:string;onClose:()=>void;onDone:(message:string)=>void|Promise<void>}){
+  const api=useAccountApi()
   const storageKey=`life798:score-exchange:${account.id}`
   const createRequestId=()=>globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
   const [unitScore,setUnitScore]=useState<100|1000>(account.availableScore>=1000?1000:100),[quantity,setQuantity]=useState(1),[requestId,setRequestId]=useState(()=>sessionStorage.getItem(storageKey)||createRequestId()),[busy,setBusy]=useState(false),[error,setError]=useState(''),[reviewRequired,setReviewRequired]=useState(false)

@@ -11,6 +11,7 @@ import {
   type ScoreRecord
 } from './upstream-data.js'
 import { upstream } from './upstream.js'
+import { waterBillOwner, type WaterBillSession } from './water-bill-matching.js'
 
 type LoginPlatform = 'user' | 'app'
 
@@ -567,6 +568,9 @@ export async function findSettlementForSession(accountId: number, sessionId: num
     if (time === null || time < earliestAcceptedTime || time > settlementUpperBound) continue
 
     const billId = detail.id || record.id
+    const neighbours = db.prepare(`SELECT id,device_id,status,started_at,result FROM water_sessions WHERE account_id=? AND started_at<=? AND started_at>=? AND status<>'failed'`)
+      .all(accountId, time + 5000, session.started_at - 24 * 60 * 60_000) as WaterBillSession[]
+    if (waterBillOwner(neighbours, { id: billId, deviceId: detail.dev?.id || '', createdAt: detail.ctime, completedAt: time }) !== session.id) continue
     const occurredAt = detail.utime ?? record.time ?? detail.ctime ?? checkedAt
     const persisted = persistWaterBill(accountId, billId, detail, occurredAt, session.id)
     if (!persisted.result) continue

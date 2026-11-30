@@ -14,8 +14,9 @@ import { parseBillDetail, parseBillList, parseDeviceInput, parseWalletOwner, res
 import { activeTaskIds, forceStopTask, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, isStrongAccessCode, recordLoginFailure, recordSmsSend, rejectIfCoolingDown, rejectIfSmsLimited } from './security.js'
 import { findSettlementForSession, syncAccountSnapshot } from './sync.js'
+import { attachBrowserAccount, browserAccounts, detachBrowserAccount, resolveBrowserAccount, revokeAccountSessions, userSessionLifetime } from './user-sessions.js'
 
-const app = express()
+export const app = express()
 const port = Number(process.env.PORT || 3103)
 const sevenDays = 7 * 86400000
 const isProd = process.env.NODE_ENV === 'production'
@@ -62,7 +63,6 @@ app.use((req, res, next) => {
 
 type AuthRequest = Request & { auth?: { role: 'user' | 'admin'; accountId: number | null; token: string; authorizationExpired: boolean; mustChangeAccessCode: boolean } }
 const adminSessionLifetime = 12 * 60 * 60_000
-const userGeneration = (hash: string) => credentialGeneration('user', hash)
 const adminGeneration = () => credentialGeneration('admin', `${adminUsername}\0${process.env.ADMIN_PASSWORD || ''}`)
 
 function session(req: AuthRequest, res: Response, next: NextFunction) {
@@ -73,30 +73,28 @@ function session(req: AuthRequest, res: Response, next: NextFunction) {
   if (!row) return res.status(401).json({ error: '登录已失效，请重新登录' })
   let authorizationExpired = false
   let mustChangeAccessCode = false
+  let accountId: number | null = null
   if (row.role === 'user') {
-    const account = getAccountById(Number(row.account_id))
-    if (!account || !account.enabled || row.credential_generation !== userGeneration(account.access_code_hash)) {
-      db.prepare('DELETE FROM sessions WHERE token=?').run(token)
-      res.clearCookie('life798_session', { path: '/' })
-      return res.status(403).json({ error: !account || !account.enabled ? '账号已停用，请联系管理员' : '访问口令已变更，请重新登录' })
-    }
-    authorizationExpired = account.auth_until <= now
-    mustChangeAccessCode = !!account.must_change_access_code
+    const header = req.get('X-Account-Id')
+    if (header !== undefined && (!/^\d+$/.test(header) || !Number.isSafeInteger(Number(header)) || Number(header) <= 0)) return res.status(400).json({ error: '账号标识无效' })
+    const account = resolveBrowserAccount(token, header === undefined ? undefined : Number(header), now)
+    // Never fall back to a different account for an explicitly scoped request.
+    if (!account) return res.status(401).json({ error: '该账号登录已失效，请重新登录', code: 'ACCOUNT_SESSION_EXPIRED' })
+    accountId = account.id
+    authorizationExpired = account.authorizationExpired
+    mustChangeAccessCode = !!account.mustChangeAccessCode
+    db.prepare('UPDATE session_accounts SET expires_at=?,last_seen_at=? WHERE session_token=? AND account_id=? AND last_seen_at<=?')
+      .run(now + userSessionLifetime, now, token, accountId, now - 5 * 60_000)
   } else if (row.credential_generation !== adminGeneration() || now - Number(row.created_at) >= adminSessionLifetime) {
     db.prepare('DELETE FROM sessions WHERE token=?').run(token)
     res.clearCookie('life798_session', { path: '/' })
     return res.status(401).json({ error: '管理员登录已失效，请重新登录' })
   }
-  // 七天滑动会话仍然成立，但把数据库和 Set-Cookie 写入节流到每五分钟一次。
   if (row.role === 'user' && now - Number(row.last_seen_at || 0) >= 5 * 60_000) {
-    const expires = now + sevenDays
-    db.prepare('UPDATE sessions SET expires_at=?,last_seen_at=? WHERE token=?').run(expires, now, token)
-    // Only the HMAC digest is stored in SQLite. Keep returning the original
-    // bearer value to the browser or the next request would hash the digest a
-    // second time and invalidate an otherwise healthy sliding session.
-    res.cookie('life798_session', rawToken, { httpOnly: true, secure: secureCookie, sameSite: 'lax', maxAge: sevenDays, path: '/' })
+    db.prepare('UPDATE sessions SET expires_at=?,last_seen_at=? WHERE token=?').run(now + userSessionLifetime, now, token)
+    res.cookie('life798_session', rawToken, { httpOnly: true, secure: secureCookie, sameSite: 'lax', maxAge: userSessionLifetime, path: '/' })
   }
-  req.auth = { role: row.role, accountId: row.account_id, token, authorizationExpired, mustChangeAccessCode }
+  req.auth = { role: row.role, accountId, token, authorizationExpired, mustChangeAccessCode }
   next()
 }
 const admin = (req: AuthRequest, res: Response, next: NextFunction) => session(req, res, () => req.auth?.role === 'admin' ? next() : res.status(403).json({ error: '需要管理员权限' }))
@@ -171,11 +169,18 @@ app.post('/api/auth/login', asyncRoute((req, res) => {
   if (account.auth_until <= Date.now()) return res.status(403).json({ error: '账号授权已到期，请联系管理员续期' })
   if (!upstream.demo && !account.user_token && !account.app_token) return res.status(403).json({ error: '该账号尚未完成后台登录验证，请联系管理员' })
   clearLoginFailures('user-login', req, body.phone)
-  const token = newToken(), now = Date.now(), expires = now + sevenDays
-  db.prepare(`DELETE FROM sessions WHERE expires_at<=? OR (role='user' AND account_id=? AND token IN (SELECT token FROM sessions WHERE role='user' AND account_id=? ORDER BY last_seen_at DESC LIMIT -1 OFFSET 2))`).run(now, account.id, account.id)
-  db.prepare(`INSERT INTO sessions(token,account_id,role,credential_generation,expires_at,created_at,last_seen_at) VALUES(?,?,?,?,?,?,?)`).run(sessionTokenHash(token), account.id, 'user', userGeneration(account.access_code_hash), expires, now, now)
+  const now = Date.now(), expires = now + sevenDays
+  const existingToken = String(req.cookies.life798_session || '')
+  const existingHash = sessionTokenHash(existingToken)
+  const existing = db.prepare("SELECT token FROM sessions WHERE token=? AND role='user' AND expires_at>?").get(existingHash, now)
+  const token = existing ? existingToken : newToken(), hashedToken = sessionTokenHash(token)
+  db.transaction(() => {
+    db.prepare('DELETE FROM sessions WHERE expires_at<=?').run(now)
+    if (!existing) db.prepare(`INSERT INTO sessions(token,role,credential_generation,expires_at,created_at,last_seen_at) VALUES(?,'user','multi-account-v1',?,?,?)`).run(hashedToken, expires, now, now)
+    attachBrowserAccount(hashedToken, account.id, now)
+  })()
   res.cookie('life798_session', token, { httpOnly: true, secure: secureCookie, sameSite: 'lax', maxAge: sevenDays, path: '/' })
-  return res.json({ account: publicAccount(account), expiresAt: expires })
+  return res.json({ account: publicAccount(account), accounts: browserAccounts(hashedToken), expiresAt: expires })
 }))
 app.post('/api/auth/admin', asyncRoute((req, res) => {
   const body = z.object({ username: z.string().min(1).max(128), password: z.string().min(1).max(128) }).parse(req.body)
@@ -202,9 +207,32 @@ app.get('/api/auth/me', session, asyncRoute((req, res) => {
   if (req.auth!.role === 'admin') return res.json({ role: 'admin' })
   const row = getAccountById(req.auth!.accountId!)
   if (!row || !row.enabled) return res.status(403).json({ error: '账号授权不可用' })
-  return res.json({ role: 'user', account: publicAccount(row), authorizationExpired: row.auth_until <= Date.now() })
+  return res.json({ role: 'user', account: publicAccount(row), accounts: browserAccounts(req.auth!.token), authorizationExpired: row.auth_until <= Date.now() })
 }))
-app.post('/api/auth/logout', session, asyncRoute((req, res) => { db.prepare('DELETE FROM sessions WHERE token=?').run(req.auth!.token); res.clearCookie('life798_session', { path: '/' }); res.json({ ok: true }) }))
+app.get('/api/auth/accounts', userAllowExpired, (req: AuthRequest, res) => res.json({ accounts: browserAccounts(req.auth!.token) }))
+app.post('/api/auth/switch', userAllowExpired, asyncRoute((req, res) => {
+  const { accountId } = z.object({ accountId: z.number().int().positive() }).parse(req.body)
+  const account = resolveBrowserAccount(req.auth!.token, accountId)
+  if (!account) return res.status(403).json({ error: '请先登录这个账号后再切换' })
+  const now = Date.now()
+  db.prepare('UPDATE sessions SET active_account_id=? WHERE token=?').run(account.id, req.auth!.token)
+  db.prepare('UPDATE session_accounts SET expires_at=?,last_seen_at=? WHERE session_token=? AND account_id=?').run(now + sevenDays, now, req.auth!.token, account.id)
+  return res.json({ account, accounts: browserAccounts(req.auth!.token) })
+}))
+app.post('/api/auth/logout', asyncRoute((req, res) => {
+  const token = sessionTokenHash(String(req.cookies.life798_session || ''))
+  const row = db.prepare('SELECT role FROM sessions WHERE token=?').get(token) as { role: string } | undefined
+  const body = z.object({ scope: z.enum(['current', 'all']).default('current'), accountId: z.number().int().positive().optional() }).parse(req.body || {})
+  if (row?.role === 'user' && body.scope === 'current') {
+    const requested = body.accountId ?? (req.get('X-Account-Id') ? Number(req.get('X-Account-Id')) : undefined)
+    const account = requested === undefined ? resolveBrowserAccount(token) : { id: requested }
+    const remaining = account ? detachBrowserAccount(token, account.id) : null
+    if (remaining) return res.json({ ok: true, account: remaining, accounts: browserAccounts(token) })
+  }
+  db.prepare('DELETE FROM sessions WHERE token=?').run(token)
+  res.clearCookie('life798_session', { path: '/' })
+  return res.json({ ok: true, account: null, accounts: [] })
+}))
 
 app.get('/api/account/captcha', session, asyncRoute(async (req, res) => {
   if (req.auth!.role !== 'user' || !req.auth!.accountId) return res.status(403).json({ error: '需要用户账号' })
@@ -318,9 +346,8 @@ app.post('/api/account/access-code', session, asyncRoute(async (req, res) => {
         authUntil: current.auth_until,
         autoTasks: true
       })
-        db.prepare("DELETE FROM sessions WHERE account_id=? AND role='user'").run(account.id)
+        revokeAccountSessions(account.id)
       })()
-      res.clearCookie('life798_session', { path: '/' })
       return res.json({ ok: true, requiresLogin: true, message: '访问口令已修改，请使用新口令重新登录' })
     } finally {
       releaseTokenRefresh(account.phone)
@@ -329,9 +356,8 @@ app.post('/api/account/access-code', session, asyncRoute(async (req, res) => {
   clearLoginFailures('user-login', req, account.phone)
   db.transaction(() => {
     db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=0,updated_at=? WHERE id=?').run(hashAccessCode(body.newCode), Date.now(), account.id)
-    db.prepare("DELETE FROM sessions WHERE account_id=? AND role='user'").run(account.id)
+    revokeAccountSessions(account.id)
   })()
-  res.clearCookie('life798_session', { path: '/' })
   return res.json({ ok: true, requiresLogin: true, message: '访问口令已修改，请使用新口令重新登录' })
 }))
 
@@ -343,7 +369,9 @@ app.get('/api/dashboard', userAllowExpired, asyncRoute((req, res) => {
   const month = Date.parse(`${parts.year}-${parts.month}-01T00:00:00+08:00`)
   const year = Date.parse(`${parts.year}-01-01T00:00:00+08:00`)
   const totals = (since: number) => db.prepare(`SELECT COALESCE(SUM(amount_yuan),0) amount,COALESCE(SUM(water_ml),0) water FROM ledger WHERE account_id=? AND kind='water' AND occurred_at>=?`).get(account.id, since) as any
-  const running = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? AND status IN ('starting','running','stopping','reconciling','settlement_pending') ORDER BY started_at DESC LIMIT 1`).get(account.id) as WaterSessionRow | undefined
+  const runningSessions = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? AND status IN (${activeWaterStatuses}) ORDER BY started_at DESC,id DESC`).all(account.id) as WaterSessionRow[]
+  const recentWater = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? ORDER BY started_at DESC,id DESC LIMIT 100`).all(account.id) as WaterSessionRow[]
+  const presentWater = (row: WaterSessionRow) => ({ ...row, result: readWaterResult(row), canRestart: row.status === 'reconciling' && !!readWaterResult(row).stopAcceptedAt && !readWaterResult(row).uncertainStart, canStop: row.status === 'running' || (row.status === 'reconciling' && !!readWaterResult(row).uncertainStart) })
   const latestWater = db.prepare('SELECT * FROM water_sessions WHERE account_id=? ORDER BY started_at DESC LIMIT 1').get(account.id) as WaterSessionRow | undefined
   // 页面先拿本地快照；过期的远端资产在后台去重刷新，不阻塞移动端首屏。
   const lastAttempt = backgroundSyncAttemptAt.get(account.id) || 0
@@ -360,7 +388,9 @@ app.get('/api/dashboard', userAllowExpired, asyncRoute((req, res) => {
     },
     devices,
     usage: { today: totals(day), month: totals(month), year: totals(year) },
-    running: running ? { ...running, result: readWaterResult(running), canStop: running.status === 'running' || (running.status === 'reconciling' && !!readWaterResult(running).uncertainStart) } : null,
+    running: runningSessions[0] ? presentWater(runningSessions[0]) : null,
+    runningSessions: runningSessions.map(presentWater),
+    recentWater: recentWater.map(presentWater),
     latestWater: latestWater ? { ...latestWater, result: readWaterResult(latestWater) } : null,
     scoreExchangeReminder: reminder.pending && !pendingExchange && account.enabled && account.auth_until > Date.now() ? reminder : null,
     demo: upstream.demo
@@ -434,6 +464,7 @@ app.delete('/api/devices/:id', user, asyncRoute((req, res) => {
 
 type WaterSessionRow = { id: number; account_id: number; device_id: string; status: string; started_at: number; finished_at: number | null; result: string }
 const waterSessionLocks = new Set<number>()
+const waterReconciliations = new Map<number, Promise<Awaited<ReturnType<typeof findSettlementForSession>>>>()
 
 function readWaterResult(row: Pick<WaterSessionRow, 'result'>) {
   try { return JSON.parse(row.result || '{}') as Record<string, unknown> } catch { return {} }
@@ -443,7 +474,15 @@ function mergeWaterResult(row: Pick<WaterSessionRow, 'result'>, value: Record<st
   return JSON.stringify({ ...readWaterResult(row), ...value })
 }
 
-async function reconcileWaterSession(sessionId: number) {
+export function reconcileWaterSession(sessionId: number) {
+  const existing = waterReconciliations.get(sessionId)
+  if (existing) return existing
+  const pending = reconcileWaterSessionOnce(sessionId).finally(() => waterReconciliations.delete(sessionId))
+  waterReconciliations.set(sessionId, pending)
+  return pending
+}
+
+async function reconcileWaterSessionOnce(sessionId: number) {
   if (waterSessionLocks.has(sessionId)) return null
   waterSessionLocks.add(sessionId)
   try {
@@ -465,7 +504,7 @@ async function reconcileWaterSession(sessionId: number) {
       const stopStillBusy = status && !status.available && stopAttemptAt > 0 && Date.now() - stopAttemptAt > 8_000
       if (row.status === 'starting' && !state.startAttemptedAt) {
         // `starting` is inserted before preflight so SQLite can serialize the
-        // account. Until a durable marker is written immediately before
+        // device. Until a durable marker is written immediately before
         // /dev/start, a busy device belongs to somebody else and must never be
         // adopted. A crashed preflight is safe to retire after its timeout.
         if (age > 120_000) db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='starting'`).run(Date.now(), mergeWaterResult(row, { message: '启动前检查已中断，未向设备发送启动请求' }), row.id)
@@ -487,9 +526,22 @@ async function reconcileWaterSession(sessionId: number) {
         db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='starting'`).run(Date.now(), mergeWaterResult(row, { message: '启动结果未确认，设备当前空闲' }), row.id)
       }
       row = db.prepare('SELECT * FROM water_sessions WHERE id=?').get(sessionId) as WaterSessionRow | undefined
+      if (row?.status === 'reconciling' && status?.available && readWaterResult(row).uncertainStart) {
+        const availableSince = Number(readWaterResult(row).uncertainAvailableSince || 0)
+        if (!availableSince) db.prepare("UPDATE water_sessions SET result=? WHERE id=? AND status='reconciling'").run(mergeWaterResult(row, { uncertainAvailableSince: Date.now() }), row.id)
+        else if (Date.now() - availableSince > 60_000) db.prepare("UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='reconciling'").run(Date.now(), mergeWaterResult(row, { message: '启动未确认，设备持续空闲，已释放接水口' }), row.id)
+        return null
+      }
       if (!row || !['reconciling', 'settlement_pending'].includes(row.status)) return null
     }
 
+    if (row.status === 'reconciling' && status?.available && !readWaterResult(row).uncertainStart) {
+      db.prepare(`UPDATE water_sessions SET status='settlement_pending',result=? WHERE id=? AND status='reconciling'`)
+        .run(mergeWaterResult(row, { pendingSettlement: true, deviceReleasedAt: Date.now(), stoppedDetectedAt: Date.now() }), row.id)
+      return null
+    }
+    // Bill polling must never delay confirmation of another outlet's stop.
+    if (row.status !== 'settlement_pending') return null
     let settlement: Awaited<ReturnType<typeof findSettlementForSession>> = null
     try {
       settlement = await findSettlementForSession(row.account_id, row.id)
@@ -508,19 +560,7 @@ async function reconcileWaterSession(sessionId: number) {
     }
 
     const result = readWaterResult(row)
-    if (result.uncertainStart && status?.available) {
-      const availableSince = Number(result.uncertainAvailableSince || 0)
-      if (!availableSince) {
-        db.prepare(`UPDATE water_sessions SET result=? WHERE id=? AND status='reconciling'`).run(mergeWaterResult(row, { uncertainAvailableSince: Date.now() }), row.id)
-      } else if (Date.now() - availableSince > 60_000) {
-        db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='reconciling'`).run(Date.now(), mergeWaterResult(row, { message: '启动请求未确认，持续检测到设备空闲，已安全释放本次作业' }), row.id)
-      }
-      return null
-    }
     const settlementSince = Number(result.stopRequestedAt || result.stopAcceptedAt || result.stoppedDetectedAt || 0)
-    if (row.status === 'reconciling' && !result.uncertainStart && status?.available && settlementSince > 0) {
-      db.prepare(`UPDATE water_sessions SET status='settlement_pending',result=? WHERE id=? AND status='reconciling'`).run(mergeWaterResult(row, { pendingSettlement: true, deviceReleasedAt: Date.now() }), row.id)
-    }
     if (row.status === 'settlement_pending') {
       const releasedAt = Number(result.deviceReleasedAt || settlementSince || row.started_at)
       if (Date.now() - releasedAt >= settlementTimeoutMs) {
@@ -538,17 +578,20 @@ async function reconcileWaterSession(sessionId: number) {
 }
 
 async function captureBillBaseline(account: ReturnType<typeof accountFor>) {
+  const checkedAt = Date.now()
   const load = (async () => {
     try {
       const response = await upstream.bills(account, 0, 50, 3)
-      if (response?.code === -99) setLoginValidity(account.id, 'app', false)
+      if (response?.code === -99) setLoginValidity(account.id, 'app', false, checkedAt, account.app_token)
       return response?.code === 0
         ? { ids: parseBillList(response).records.map(record => record.id).filter(Boolean), captured: true }
         : { ids: [] as string[], captured: false }
     } catch { return { ids: [] as string[], captured: false } }
   })()
   const timeout = new Promise<{ ids: string[]; captured: boolean }>(resolveTimeout => {
-    const timer = setTimeout(() => resolveTimeout({ ids: [], captured: false }), 4_000)
+    // A delayed bill endpoint must not hold the next water start. Missing
+    // baselines are handled conservatively by device/time ownership matching.
+    const timer = setTimeout(() => resolveTimeout({ ids: [], captured: false }), 250)
     timer.unref()
   })
   return Promise.race([load, timeout])
@@ -557,6 +600,7 @@ async function captureBillBaseline(account: ReturnType<typeof accountFor>) {
 let pendingSettlementScanAt = 0
 let pendingSettlementCursor = 0
 let waterScanRunning = false
+let settlementScanRunning = false
 async function scanWaterSessions() {
   if (waterScanRunning) return
   waterScanRunning = true
@@ -566,15 +610,21 @@ async function scanWaterSessions() {
   // ten minutes. Delayed settlements end after settlementTimeoutMs, so a 10 s
   // recheck stays cheap while letting the timeout fire close to its deadline.
   const rows = db.prepare(`SELECT id FROM water_sessions WHERE status IN (${activeWaterStatuses})`).all() as Array<{ id: number }>
-  if (now - pendingSettlementScanAt >= 10_000) {
+  if (!settlementScanRunning && now - pendingSettlementScanAt >= 10_000) {
     pendingSettlementScanAt = now
-    const count = Number((db.prepare(`SELECT COUNT(*) n FROM water_sessions WHERE status='settlement_pending'`).get() as { n: number }).n)
-    if (count) {
-      if (pendingSettlementCursor >= count) pendingSettlementCursor = 0
-      const pending = db.prepare(`SELECT id FROM water_sessions WHERE status='settlement_pending' ORDER BY id LIMIT 20 OFFSET ?`).all(pendingSettlementCursor) as Array<{ id: number }>
-      rows.push(...pending)
-      pendingSettlementCursor = (pendingSettlementCursor + pending.length) % count
-    }
+    settlementScanRunning = true
+    void (async () => {
+      try {
+        const count = Number((db.prepare("SELECT COUNT(*) n FROM water_sessions WHERE status='settlement_pending'").get() as { n: number }).n)
+        if (!count) return
+        if (pendingSettlementCursor >= count) pendingSettlementCursor = 0
+        const pending = db.prepare("SELECT id FROM water_sessions WHERE status='settlement_pending' ORDER BY id LIMIT 20 OFFSET ?").all(pendingSettlementCursor) as Array<{ id: number }>
+        pendingSettlementCursor = (pendingSettlementCursor + pending.length) % count
+        for (const item of pending) {
+          try { await reconcileWaterSession(item.id) } catch (error) { console.error('water settlement failed', error) }
+        }
+      } finally { settlementScanRunning = false }
+    })()
   }
   let cursor = 0
   const worker = async () => {
@@ -598,12 +648,10 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
   const dailyLimit = Math.min(500, Math.max(1, Number.parseInt(process.env.WATER_DAILY_START_LIMIT || '50', 10) || 50))
   const actualStarts = Number((db.prepare(`SELECT COUNT(*) n FROM water_sessions WHERE account_id=? AND started_at>=? AND status IN ('running','stopping','reconciling','settlement_pending','finished')`).get(account.id, shanghaiStartOfDay()) as { n: number }).n)
   if (actualStarts >= dailyLimit) return res.status(429).json({ error: `今日取水次数已达到安全上限（${dailyLimit} 次），请联系管理员核查` })
-  const latestStart = db.prepare(`SELECT started_at FROM water_sessions WHERE account_id=? AND status IN ('running','stopping','reconciling','settlement_pending','finished') ORDER BY started_at DESC LIMIT 1`).get(account.id) as { started_at: number } | undefined
-  if (latestStart && Date.now() - latestStart.started_at < 10_000) {
-    const retryAfter = Math.ceil((10_000 - (Date.now() - latestStart.started_at)) / 1000)
-    res.setHeader('Retry-After', String(retryAfter))
-    return res.status(429).json({ error: '取水操作过于频繁，请确认上一笔状态后重试', retryAfter })
-  }
+  const previousStop = db.prepare(`SELECT id FROM water_sessions WHERE account_id=? AND device_id=? AND status='reconciling'`).get(account.id, deviceId) as { id: number } | undefined
+  if (previousStop) await reconcileWaterSession(previousStop.id)
+  // Status confirmation awaited above; recheck account-wide exclusions before reserving.
+  if (activeTaskIds().has(account.id) || db.prepare("SELECT 1 FROM task_runs WHERE account_id=? AND status='running'").get(account.id)) return res.status(409).json({ error: '积分任务正在运行，请完成后再启动取水' })
   let sessionId: number
   let startAttempted = false
   try {
@@ -616,9 +664,9 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
   } catch {
     const tokenRefresh = tokenRefreshActive(account.id)
     const exchange = db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(account.id)
-    const own = db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND status IN (${blockingWaterStatuses})`).get(account.id)
+    const own = db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND device_id=? AND status IN (${activeWaterStatuses})`).get(account.id, deviceId)
     const device = db.prepare(`SELECT 1 FROM water_sessions WHERE device_id=? AND status IN (${activeWaterStatuses})`).get(deviceId)
-    return res.status(409).json({ error: tokenRefresh ? '账号正在更新登录状态，请稍后再启动取水' : exchange ? '积分兑换正在处理或等待核验，请完成后再启动取水' : own ? '当前账号已有正在启动、运行或结算中的取水作业' : device ? '该设备正由其他账号控制，请稍后重试' : '暂时无法登记取水作业，请稍后重试' })
+    return res.status(409).json({ error: tokenRefresh ? '账号正在更新登录状态，请稍后再启动取水' : exchange ? '积分兑换正在处理或等待核验，请完成后再启动取水' : own ? '这个接水口正在启动或运行，请勿重复启动' : device ? '该设备正由其他账号控制，请稍后重试' : '暂时无法登记取水作业，请稍后重试' })
   }
   const fail = (status: number, message: string, details: Record<string, unknown> = {}) => {
     db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='starting'`).run(Date.now(), JSON.stringify({ message, ...details }), sessionId)
@@ -708,10 +756,16 @@ app.patch('/api/account/preferences', user, asyncRoute(async (req, res) => {
   return res.json({ ok: true, autoDeduct: true })
 }))
 app.post('/api/water/stop', userAllowExpired, asyncRoute(async (req, res) => {
-  const account = accountFor(req), running = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? AND status IN (${blockingWaterStatuses}) ORDER BY started_at DESC LIMIT 1`).get(account.id) as WaterSessionRow | undefined
-  if (!running) return res.status(404).json({ error: '没有正在进行的取水作业' })
+  const body = z.object({ deviceId: z.string().min(1), sessionId: z.number().int().positive().optional() }).parse(req.body)
+  const account = accountFor(req), deviceId = normalizeDeviceId(body.deviceId)
+  const running = (body.sessionId
+    ? db.prepare('SELECT * FROM water_sessions WHERE id=? AND account_id=? AND device_id=?').get(body.sessionId, account.id, deviceId)
+    : db.prepare(`SELECT * FROM water_sessions WHERE account_id=? AND device_id=? AND status IN (${activeWaterStatuses}) ORDER BY id DESC LIMIT 1`).get(account.id, deviceId)) as WaterSessionRow | undefined
+  if (!running) return res.status(404).json({ error: '这个接水口没有正在进行的取水作业' })
+  if (['settlement_pending', 'finished', 'manual_review'].includes(running.status)) return res.json({ ok: true, sessionId: running.id, message: '本次取水已停止' })
   if (running.status === 'starting') return res.status(409).json({ error: '设备正在启动，请稍候再停止' })
-  if (running.status === 'settlement_pending' || running.status === 'stopping' || (running.status === 'reconciling' && !readWaterResult(running).uncertainStart)) return res.status(202).json({ ok: true, sessionId: running.id, pendingSettlement: true, message: '停止请求已提交，正在核验账单' })
+  if (running.status === 'stopping' || (running.status === 'reconciling' && !readWaterResult(running).uncertainStart)) return res.status(202).json({ ok: true, sessionId: running.id, message: '正在确认设备停止状态' })
+  if (running.status !== 'running' && running.status !== 'reconciling') return res.status(409).json({ error: '取水作业已结束，请刷新设备状态' })
   const claimed = db.prepare(`UPDATE water_sessions SET status='stopping',result=? WHERE id=? AND status=?`).run(mergeWaterResult(running, { stopRequestedAt: Date.now() }), running.id, running.status)
   if (!claimed.changes) return res.status(202).json({ ok: true, sessionId: running.id, pendingSettlement: true, message: '正在停止或核验账单' })
   let response: any
@@ -721,8 +775,8 @@ app.post('/api/water/stop', userAllowExpired, asyncRoute(async (req, res) => {
     let available = false
     try { available = !!parseDeviceStatus(await upstream.deviceStatus(account, running.device_id))?.available } catch { /* Allow a safe manual retry. */ }
     const current = db.prepare('SELECT result FROM water_sessions WHERE id=?').get(running.id) as WaterSessionRow
-    db.prepare(`UPDATE water_sessions SET status=?,result=? WHERE id=? AND status='stopping'`).run(available ? 'reconciling' : 'running', mergeWaterResult(current || running, { stopError: (error as Error).message, ...(available ? { stoppedDetectedAt: Date.now() } : {}) }), running.id)
-    if (available) return res.status(202).json({ ok: true, sessionId: running.id, pendingSettlement: true, message: '停止响应超时，但设备已停止，正在核验账单' })
+    db.prepare(`UPDATE water_sessions SET status=?,result=? WHERE id=? AND status='stopping'`).run(available ? 'settlement_pending' : 'running', mergeWaterResult(current || running, { stopError: (error as Error).message, ...(available ? { stoppedDetectedAt: Date.now(), deviceReleasedAt: Date.now(), pendingSettlement: true } : {}) }), running.id)
+    if (available) return res.status(202).json({ ok: true, sessionId: running.id, pendingSettlement: true, message: '设备已停止，可以再次接水' })
     return res.status(502).json({ error: '停止请求未确认，设备可能仍在运行，请再次点击停止' })
   }
   if (response?.code !== 0) {
@@ -743,9 +797,9 @@ app.post('/api/water/stop', userAllowExpired, asyncRoute(async (req, res) => {
     return res.json({ ok: true, sessionId: running.id, result })
   }
   db.prepare(`UPDATE water_sessions SET status='reconciling',result=? WHERE id=? AND status='stopping'`).run(mergeWaterResult(running, { stopAcceptedAt: Date.now() }), running.id)
-  const result = await reconcileWaterSession(running.id)
-  if (result) return res.json({ ok: true, sessionId: running.id, result })
-  return res.status(202).json({ ok: true, sessionId: running.id, pendingSettlement: true, message: '设备已停止，账单与积分正在后台核验' })
+  // Device-state confirmation is independent of slow bill and wallet requests.
+  void reconcileWaterSession(running.id).catch(error => console.error('water stop confirmation failed', error))
+  return res.status(202).json({ ok: true, sessionId: running.id, message: '停止指令已发送，账单会自动更新' })
 }))
 
 app.post('/api/account/sync', user, asyncRoute(async (req, res) => {
@@ -793,7 +847,7 @@ app.patch('/api/admin/accounts/:id', admin, asyncRoute((req, res) => {
     if (db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(row.id)) return res.status(409).json({ error: '该账号仍有积分兑换正在处理或待核验，不能停用' })
   }
   const updated = upsertAccount({ phone: row.phone, name: body.name ?? row.name, authUntil: body.days ? Date.now() + body.days * 86400000 : row.auth_until, enabled: body.enabled ?? !!row.enabled, autoTasks: true })
-  if (body.enabled === false) db.prepare(`DELETE FROM sessions WHERE account_id=? AND role='user'`).run(row.id)
+  if (body.enabled === false) revokeAccountSessions(row.id)
   return res.json({ account: publicAccount(updated) })
 }))
 app.post('/api/admin/accounts/:id/reset-access-code', admin, asyncRoute((req, res) => {
@@ -803,7 +857,7 @@ app.post('/api/admin/accounts/:id/reset-access-code', admin, asyncRoute((req, re
   if (active) return res.status(409).json({ error: '该账号仍有取水或结算作业，请先停止并完成核验后再重置口令' })
   db.transaction(() => {
     db.prepare('UPDATE accounts SET access_code_hash=?,must_change_access_code=0,auto_tasks=1,auto_deduct=1,updated_at=? WHERE id=?').run(hashAccessCode(INITIAL_ACCESS_CODE), Date.now(), accountId)
-    db.prepare("DELETE FROM sessions WHERE account_id=? AND role='user'").run(accountId)
+    revokeAccountSessions(accountId)
   })()
   return res.json({ ok: true, initialAccessCode: INITIAL_ACCESS_CODE, account: publicAccount(getAccountById(accountId)!), message: '访问口令已重置，用户可直接使用默认口令登录' })
 }))
@@ -1162,30 +1216,32 @@ app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
   res.status(status).json({ error: message || '服务器内部错误' })
 })
 
-const scheduler = startScheduler()
-scanWaterSessions()
-const waterTimer = setInterval(scanWaterSessions, 5_000)
-waterTimer.unref()
-const httpServer = app.listen(port, '0.0.0.0', () => console.log(`Life798 web listening on :${port}; task cron=${scheduler.expression}; scheduler=${scheduler.enabled ? 'enabled' : 'disabled'}; demo=${upstream.demo}`))
-let shuttingDown = false
-function shutdown(signal: string) {
-  if (shuttingDown) return
-  shuttingDown = true
-  console.log(`${signal}: stopping scheduler and HTTP listener`)
-  clearInterval(waterTimer)
-  scheduler.stop()
-  httpServer.close(() => {
-    const finish = () => { try { db.close() } finally { process.exit(0) } }
-    if (!activeTaskIds().size && !waterSessionLocks.size) return finish()
-    const deadline = Date.now() + 8_000
-    const drain = setInterval(() => {
-      if ((!activeTaskIds().size && !waterSessionLocks.size) || Date.now() >= deadline) {
-        clearInterval(drain)
-        finish()
-      }
-    }, 200)
-  })
-  setTimeout(() => process.exit(0), 12_000).unref()
+if (process.env.NODE_ENV !== 'test') {
+  const scheduler = startScheduler()
+  scanWaterSessions()
+  const waterTimer = setInterval(scanWaterSessions, 5_000)
+  waterTimer.unref()
+  const httpServer = app.listen(port, '0.0.0.0', () => console.log(`Life798 web listening on :${port}; task cron=${scheduler.expression}; scheduler=${scheduler.enabled ? 'enabled' : 'disabled'}; demo=${upstream.demo}`))
+  let shuttingDown = false
+  function shutdown(signal: string) {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log(`${signal}: stopping scheduler and HTTP listener`)
+    clearInterval(waterTimer)
+    scheduler.stop()
+    httpServer.close(() => {
+      const finish = () => { try { db.close() } finally { process.exit(0) } }
+      if (!activeTaskIds().size && !waterSessionLocks.size) return finish()
+      const deadline = Date.now() + 8_000
+      const drain = setInterval(() => {
+        if ((!activeTaskIds().size && !waterSessionLocks.size) || Date.now() >= deadline) {
+          clearInterval(drain)
+          finish()
+        }
+      }, 200)
+    })
+    setTimeout(() => process.exit(0), 12_000).unref()
+  }
+  process.once('SIGTERM', () => shutdown('SIGTERM'))
+  process.once('SIGINT', () => shutdown('SIGINT'))
 }
-process.once('SIGTERM', () => shutdown('SIGTERM'))
-process.once('SIGINT', () => shutdown('SIGINT'))

@@ -57,12 +57,23 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+  active_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
   role TEXT NOT NULL DEFAULT 'user',
   credential_generation TEXT NOT NULL DEFAULT '',
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_accounts (
+  session_token TEXT NOT NULL REFERENCES sessions(token) ON DELETE CASCADE,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  credential_generation TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY(session_token, account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_accounts_account ON session_accounts(account_id);
 CREATE TABLE IF NOT EXISTS auth_attempts (
   scope TEXT NOT NULL,
   key_hash TEXT NOT NULL,
@@ -222,33 +233,21 @@ if (!sessionColumns.has('credential_generation')) {
 // cleanup. Current sessions always carry a non-empty credential generation.
 db.exec("DELETE FROM sessions WHERE credential_generation='' OR credential_generation IS NULL")
 
-// Waiting for a delayed upstream bill remains part of the same operation. Before
-// tightening the partial unique index, resolve only historical rows that would
-// otherwise make the migration fail; the newest row remains recoverable.
+if (!sessionColumns.has('active_account_id')) {
+  db.exec('ALTER TABLE sessions ADD COLUMN active_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL')
+}
+// Preserve existing browser logins while moving account ownership to individual
+// memberships. Deleting one account must not delete the other browser logins.
 db.transaction(() => {
-  db.exec('DROP INDEX IF EXISTS idx_one_active_water_per_account')
-  const conflicts = db.prepare(`
-    SELECT account_id FROM water_sessions
-    WHERE status IN ('starting','running','stopping','reconciling','settlement_pending')
-    GROUP BY account_id HAVING COUNT(*)>1
-  `).all() as Array<{ account_id: number }>
-  const rows = db.prepare(`
-    SELECT id,result FROM water_sessions
-    WHERE account_id=? AND status IN ('starting','running','stopping','reconciling','settlement_pending')
-    ORDER BY started_at DESC,id DESC
-  `)
-  const retire = db.prepare(`UPDATE water_sessions SET status='manual_review',finished_at=?,result=? WHERE id=?`)
-  for (const conflict of conflicts) {
-    const values = rows.all(conflict.account_id) as Array<{ id: number; result: string }>
-    for (const old of values.slice(1)) {
-      let result: Record<string, unknown> = {}
-      try { result = JSON.parse(old.result || '{}') } catch { /* Preserve a valid JSON result. */ }
-      retire.run(Date.now(), JSON.stringify({ ...result, message: '数据库升级时发现重复活跃作业，请人工核对账单' }), old.id)
-    }
-  }
-  db.exec(`CREATE UNIQUE INDEX idx_one_active_water_per_account
-    ON water_sessions(account_id) WHERE status IN ('starting','running','stopping','reconciling','settlement_pending')`)
+  db.exec(`INSERT OR IGNORE INTO session_accounts(session_token,account_id,credential_generation,expires_at,created_at,last_seen_at)
+    SELECT token,account_id,credential_generation,expires_at,created_at,last_seen_at FROM sessions WHERE role='user' AND account_id IS NOT NULL`)
+  db.exec("UPDATE sessions SET active_account_id=account_id,account_id=NULL WHERE role='user' AND account_id IS NOT NULL")
 })()
+
+// An account can control several outlets. Only the physical device remains
+// exclusive; completed water operations may reconcile their bills independently.
+db.exec('DROP INDEX IF EXISTS idx_one_active_water_per_account')
+db.exec('CREATE INDEX IF NOT EXISTS idx_water_account_status ON water_sessions(account_id,status,started_at)')
 
 // A public device may be saved by several accounts, but only one account may
 // control it at a time. Settlement-only rows no longer hold the physical lock.
