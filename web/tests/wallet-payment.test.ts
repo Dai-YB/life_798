@@ -12,15 +12,16 @@ describe('积分与钱包支付独立于支付宝免密', () => {
   let database: typeof import('../server/db.js')
   let reconcileWaterSession: typeof import('../server/index.js').reconcileWaterSession
   const deviceId = '460088696945'
-  const calls: Array<{ path: string; query: URLSearchParams; body: any }> = []
+  const calls: Array<{ path: string; query: URLSearchParams; body: any; token: string | null }> = []
   let score = 2000, wallet = 0, billStatus = 3
   let startResult: any, preferenceResult: any, exchangeResult: any
+  let walletResult: any
   let startError: Error | null = null
   let waterBill: Record<string, unknown> | null = null
 
-  async function request(path: string, body: unknown) {
+  async function request(path: string, body?: unknown) {
     const response = await httpFetch(base + '/api' + path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-Account-Id': String(accountId) },
+      method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-Account-Id': String(accountId) },
       body: JSON.stringify(body)
     })
     const setCookie = response.headers.get('set-cookie')
@@ -28,7 +29,8 @@ describe('积分与钱包支付独立于支付宝免密', () => {
     return { status: response.status, data: await response.json() as any }
   }
   const start = () => request('/water/start', { deviceId })
-  const exchange = () => request('/account/score-exchange', { score: 1000, confirmNew: true, requestId: 'wallet-payment-test-request' })
+  const exchange = (merchantId?: string) => request('/account/score-exchange', { score: 1000, confirmNew: true, requestId: 'wallet-payment-test-request', merchantId })
+  const preview = () => request('/account/score-exchange/target')
   const starts = () => calls.filter(call => call.path === '/dev/start')
   const exchanges = () => calls.filter(call => call.path === '/acc/score/score-use')
   const session = () => database.db.prepare('SELECT status,result FROM water_sessions WHERE account_id=? ORDER BY id DESC LIMIT 1').get(accountId) as { status: string; result: string }
@@ -49,11 +51,11 @@ describe('积分与钱包支付独立于支付宝免密', () => {
       if (url.origin !== 'https://payment-fixture.invalid') throw new Error('Unexpected network request: ' + url.origin)
       const path = url.pathname.replace('/api/v1', '')
       const body = init?.body ? JSON.parse(String(init.body)) : null
-      calls.push({ path, query: url.searchParams, body })
+      calls.push({ path, query: url.searchParams, body, token: new Headers(init?.headers).get('Authorization') })
       let result: unknown
       switch (path) {
         case '/acc/wallet/owner':
-          result = { code: 0, data: { aw: { id: 'wallet-1', ep: { id: 'campus-wallet', name: '校园钱包' }, owner: { id: 'owner-1' }, total: wallet, olGift: wallet, auth: false } } }
+          result = walletResult ?? { code: 0, data: { aw: { id: 'wallet-1', ep: { id: 'campus-wallet', name: '校园钱包' }, owner: { id: 'owner-1' }, total: wallet, olGift: wallet, auth: false } } }
           break
         case '/acc/score/mission-lst': result = { code: 0, data: { accScoreRsp: { validScore: score, totalScore: 2000 }, missions: [] } }; break
         case '/acc/score/score-lst': result = { code: 0, data: [] }; break
@@ -62,6 +64,7 @@ describe('积分与钱包支付独立于支付宝免密', () => {
           if (exchangeResult) { result = exchangeResult; break }
           score -= body.score
           wallet += body.score / 1000
+          walletResult = null // Model an accepted first exchange opening the user's wallet.
           result = { code: 0, data: { sn: 'exchange-bill' } }
           break
         case '/bill/view-full':
@@ -93,7 +96,9 @@ describe('积分与钱包支付独立于支付宝免密', () => {
     database.db.prepare('DELETE FROM accounts').run()
     score = 2000; wallet = 0; billStatus = 3
     startResult = { code: 0 }; preferenceResult = { code: 0 }; exchangeResult = null; startError = null
-    waterBill = null
+    waterBill = null; walletResult = null
+    vi.stubEnv('SCORE_EXCHANGE_MERCHANT_ID', 'campus-wallet')
+    vi.stubEnv('SCORE_EXCHANGE_MERCHANT_NAME', '校园钱包')
     calls.length = 0; cookie = ''
     const phone = `13800000${String(++sequence).padStart(3, '0')}`
     const account = database.upsertAccount({ phone, appToken: 'offline-app-token', accessCode: 'life798', authUntil: Date.now() + 86400000 })
@@ -123,6 +128,83 @@ describe('积分与钱包支付独立于支付宝免密', () => {
     expect(exchanges()).toHaveLength(1)
     expect((await start()).status).toBe(200)
     expect(starts().map(call => call.query.get('ptype'))).toEqual(['91'])
+  })
+
+  it('空钱包账号无需设备或免密，先确认商家，再用自己的令牌兑换并核验到账', async () => {
+    walletResult = { code: 0 } // Exact shape observed on the unsigned account.
+    database.db.prepare('DELETE FROM devices WHERE account_id=?').run(accountId)
+    database.db.prepare('UPDATE accounts SET eid=? WHERE id=?').run('saved-eid-is-not-a-merchant', accountId)
+    const target = await preview()
+    expect(target).toMatchObject({ status: 200, data: { target: { merchantId: 'campus-wallet', name: '校园钱包', source: 'configured' } } })
+    expect(exchanges()).toHaveLength(0)
+    expect(database.db.prepare('SELECT COUNT(*) n FROM score_exchanges WHERE account_id=?').get(accountId)).toEqual({ n: 0 })
+    const result = await exchange(target.data.target.merchantId)
+    expect(result.status).toBe(200)
+    expect(result.data.account).toMatchObject({ availableScore: 1000, walletBalance: 1, userLogin: false })
+    expect(exchanges()).toMatchObject([{ token: 'offline-app-token', body: { ep: { id: 'campus-wallet' }, score: 1000, type: 1 } }])
+    expect(starts()).toHaveLength(0)
+    expect(calls.some(call => /alipay|sign|recharge/.test(call.path))).toBe(false)
+    expect((await exchange('campus-wallet')).data.replayed).toBe(true)
+    expect(exchanges()).toHaveLength(1)
+  })
+
+  it.each([undefined, 'unconfirmed-other-campus'])('空钱包时缺少或伪造商家确认 %s 不会扣分', async merchantId => {
+    walletResult = { code: 0 }
+    const result = await exchange(merchantId)
+    expect(result).toMatchObject({ status: 409, data: { code: 'EXCHANGE_TARGET_CHANGED' } })
+    expect(exchanges()).toHaveLength(0)
+    expect(database.getAccountById(accountId)).toMatchObject({ available_score: 2000, wallet_balance: 0 })
+  })
+
+  it('预览后商家配置变化会要求重新确认，不向其他商家提交兑换', async () => {
+    walletResult = { code: 0 }
+    const target = (await preview()).data.target
+    vi.stubEnv('SCORE_EXCHANGE_MERCHANT_ID', 'another-campus')
+    expect((await exchange(target.merchantId)).data.code).toBe('EXCHANGE_TARGET_CHANGED')
+    expect(exchanges()).toHaveLength(0)
+  })
+
+  it('没有配置商家时空钱包账号不能绕过确认，已有钱包仍正常兑换', async () => {
+    vi.stubEnv('SCORE_EXCHANGE_MERCHANT_ID', '')
+    vi.stubEnv('SCORE_EXCHANGE_MERCHANT_NAME', '')
+    walletResult = { code: 0 }
+    expect((await preview()).status).toBe(409)
+    walletResult = null
+    expect((await preview()).data.target.source).toBe('wallet')
+    expect((await exchange('campus-wallet')).status).toBe(200)
+  })
+
+  it.each([{ code: -88, msg: '上游钱包限制' }, { msg: 'missing outcome' }])('钱包查询异常不启用商家备用配置：%j', async rejection => {
+    walletResult = rejection
+    expect((await preview()).status).toBe(502)
+    expect((await exchange('campus-wallet')).status).toBe(502)
+    expect(exchanges()).toHaveLength(0)
+  })
+
+  it('目标查询发现登录过期时更新登录状态，不能继续兑换', async () => {
+    walletResult = { code: -99, msg: '登录过期' }
+    expect((await preview()).status).toBe(409)
+    expect(database.getAccountById(accountId)?.app_login_valid).toBe(0)
+    expect((await exchange('campus-wallet')).status).toBe(409)
+    expect(exchanges()).toHaveLength(0)
+  })
+
+  it('备用商家兑换仍保留上游拒绝原因，并保持余额和积分不变', async () => {
+    walletResult = { code: 0 }
+    exchangeResult = { code: -88, msg: '此账号不允许兑换' }
+    expect(await exchange('campus-wallet')).toMatchObject({ status: 400, data: { error: '此账号不允许兑换', code: 'EXCHANGE_REJECTED' } })
+    expect(database.getAccountById(accountId)).toMatchObject({ available_score: 2000, wallet_balance: 0 })
+    expect(starts()).toHaveLength(0)
+  })
+
+  it('空钱包兑换账单待核验时仍阻止重复扣分，核验原单无需重新查询钱包', async () => {
+    walletResult = { code: 0 }; billStatus = 2
+    expect((await exchange('campus-wallet')).status).toBe(202)
+    expect((await exchange('campus-wallet')).status).toBe(409)
+    walletResult = { code: -88, msg: '钱包暂不可用' }; billStatus = 3
+    const result = await request('/account/score-exchange', { score: 1000, reconcileOnly: true, requestId: 'reconcile-configured-wallet' })
+    expect(result).toMatchObject({ status: 200, data: { reconciled: true } })
+    expect(exchanges()).toHaveLength(1)
   })
 
   it.each([{ points: 2000, balance: 0 }, { points: 0, balance: 2 }])('积分 $points、钱包 $balance 时不在本地增加免密门槛或自动兑换', async ({ points, balance }) => {

@@ -10,11 +10,12 @@ import { z } from 'zod'
 import { acknowledgeScoreExchangeReminder, accountSecret, allAccounts, db, getAccountById, getAccountByPhone, INITIAL_ACCESS_CODE, maskPhone, publicAccount, refreshScoreExchangeReminder, seedDemo, setLoginValidity, upsertAccount } from './db.js'
 import { credentialGeneration, hashAccessCode, newToken, safeEqual, sessionTokenHash, verifyAccessCode } from './crypto.js'
 import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, upstream } from './upstream.js'
-import { parseBillDetail, parseBillList, parseDeviceInput, parseWalletOwner, resolveQrPayload } from './upstream-data.js'
+import { parseBillDetail, parseBillList, parseDeviceInput, resolveQrPayload } from './upstream-data.js'
 import { activeTaskIds, forceStopTask, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, isStrongAccessCode, recordLoginFailure, recordSmsSend, rejectIfCoolingDown, rejectIfSmsLimited } from './security.js'
 import { findSettlementForSession, syncAccountSnapshot } from './sync.js'
 import { attachBrowserAccount, browserAccounts, detachBrowserAccount, resolveBrowserAccount, revokeAccountSessions, userSessionLifetime } from './user-sessions.js'
+import { confirmScoreExchangeTarget, resolveScoreExchangeTarget, ScoreExchangeTargetError, type ScoreExchangeTarget } from './score-exchange-target.js'
 
 export const app = express()
 const port = Number(process.env.PORT || 3103)
@@ -881,10 +882,33 @@ function finalizeScoreExchange(exchangeId: number, accountId: number, billId: st
   })()
 }
 
+function exchangeTarget(response: unknown) {
+  return resolveScoreExchangeTarget(response, { id: process.env.SCORE_EXCHANGE_MERCHANT_ID, name: process.env.SCORE_EXCHANGE_MERCHANT_NAME })
+}
+
+async function previewScoreExchangeTarget(accountId: number, res: Response) {
+  const row = getAccountById(accountId)
+  if (!Number.isInteger(accountId) || accountId <= 0 || !row) return res.status(404).json({ error: '账号不存在' })
+  if (!row.enabled || row.auth_until <= Date.now()) return res.status(409).json({ error: '账号已停用或授权已到期，不能兑换' })
+  if (!upstream.demo && (!row.app_token || row.app_login_valid === 0)) return res.status(409).json({ error: '用水端登录不可用，请先完成对应端短信验证' })
+  if (tokenRefreshActive(accountId)) return res.status(409).json({ error: '账号正在更新登录状态，请稍后再兑换积分' })
+  try {
+    const response = await upstream.wallet(accountSecret(row))
+    if (Number(response?.code) === -99) {
+      setLoginValidity(accountId, 'app', false)
+      return res.status(409).json({ error: '用水端登录已过期，请先重新验证' })
+    }
+    return res.json({ target: exchangeTarget(response) })
+  } catch (error) {
+    return res.status(error instanceof ScoreExchangeTargetError ? error.status : 502).json({ error: (error as Error).message || '兑换商家查询失败' })
+  }
+}
+
 async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res: Response) {
   const body = z.object({
     score: z.number().int().min(100).max(100_000).refine(value => value % 100 === 0, '兑换积分必须是 100 的正整数倍'),
     requestId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/).optional(),
+    merchantId: z.string().trim().min(1).max(128).optional(),
     confirmNew: z.literal(true).optional(),
     reconcileOnly: z.literal(true).optional()
   }).refine(value => value.confirmNew === true !== (value.reconcileOnly === true), '必须明确选择新兑换或仅核验上一笔').parse(rawBody)
@@ -940,7 +964,7 @@ async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res:
   }
 
   let account: ReturnType<typeof accountSecret>
-  let wallet: ReturnType<typeof parseWalletOwner>
+  let target: ScoreExchangeTarget
   try {
     const snapshot = await syncAccountSnapshot(accountId, { force: true, bills: false })
     row = getAccountById(accountId)!
@@ -955,16 +979,13 @@ async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res:
     if (Number(walletResponse?.code) === -99) {
       db.prepare("UPDATE score_exchanges SET status='failed',message='登录已过期',finished_at=? WHERE id=? AND status='preparing'").run(Date.now(), exchangeId)
       setLoginValidity(accountId, 'app', false)
-      return res.status(409).json({ error: '用水端登录已过期，请先重新验证' })
+      return res.status(409).json({ error: '用水端登录已过期，请先重新验证', code: 'EXCHANGE_REJECTED' })
     }
-    wallet = parseWalletOwner(walletResponse)
-    if (!wallet?.eid) {
-      db.prepare("UPDATE score_exchanges SET status='failed',message=?,finished_at=? WHERE id=? AND status='preparing'").run(walletResponse?.msg || '钱包信息缺失', Date.now(), exchangeId)
-      return res.status(502).json({ error: walletResponse?.msg || '未找到可接收兑换余额的钱包' })
-    }
+    target = exchangeTarget(walletResponse)
+    confirmScoreExchangeTarget(target, body.merchantId)
   } catch (error) {
     db.prepare("UPDATE score_exchanges SET status='failed',message=?,finished_at=? WHERE id=? AND status='preparing'").run((error as Error).message || '兑换预检失败', Date.now(), exchangeId)
-    return res.status(502).json({ error: (error as Error).message || '兑换预检失败', code: 'EXCHANGE_REJECTED' })
+    return res.status(error instanceof ScoreExchangeTargetError ? error.status : 502).json({ error: (error as Error).message || '兑换预检失败', code: error instanceof ScoreExchangeTargetError ? error.code : 'EXCHANGE_REJECTED' })
   }
 
   const submittedAt = Date.now()
@@ -972,7 +993,7 @@ async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res:
   if (!submitted.changes) return res.status(409).json({ error: '兑换状态已变化，未提交上游，请刷新后重试' })
   let response: any
   try {
-    response = await upstream.exchangeScore(account, wallet!.eid, body.score)
+    response = await upstream.exchangeScore(account, target.merchantId, body.score)
   } catch (error) {
     db.prepare("UPDATE score_exchanges SET message=? WHERE id=? AND status='pending'").run(`上游结果不确定：${(error as Error).message}`, exchangeId)
     return res.status(502).json({ error: '兑换请求结果不确定，请联系管理员核对官方记录，勿重复兑换', code: 'EXCHANGE_REVIEW_REQUIRED', reviewAfter: submittedAt + 10 * 60_000 })
@@ -999,8 +1020,10 @@ async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res:
   const changed = finalizeScoreExchange(exchangeId, accountId, billId, body.score, completedAt)
   if (!changed) return res.status(409).json({ error: '兑换状态已变化，请刷新后重试' })
   if (!upstream.demo) await syncAccountSnapshot(accountId, { force: true, bills: false })
-  return res.json({ ok: true, requestId: requestKey, score: body.score, walletCredit: body.score / 1000, billId, account: publicAccount(getAccountById(accountId)!), message: `${body.score} 积分已兑换至「${wallet!.name || '当前钱包'}」并完成账单核验` })
+  return res.json({ ok: true, requestId: requestKey, score: body.score, walletCredit: body.score / 1000, billId, account: publicAccount(getAccountById(accountId)!), message: `${body.score} 积分已兑换至「${target.name}」并完成账单核验` })
 }
+app.get('/api/account/score-exchange/target', user, asyncRoute((req, res) => previewScoreExchangeTarget(req.auth!.accountId!, res)))
+app.get('/api/admin/accounts/:id/score-exchange/target', admin, asyncRoute((req, res) => previewScoreExchangeTarget(Number(req.params.id), res)))
 app.post('/api/account/score-exchange', user, asyncRoute((req, res) => exchangeScoreForAccount(req.auth!.accountId!, req.body, res)))
 app.post('/api/admin/accounts/:id/score-exchange', admin, asyncRoute((req, res) => exchangeScoreForAccount(Number(req.params.id), req.body, res)))
 app.post('/api/admin/accounts/:id/score-exchange/release', admin, asyncRoute(async (req, res) => {

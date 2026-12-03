@@ -296,12 +296,41 @@ function ScoreExchange({account,endpoint,releaseEndpoint,onClose,onDone}:{accoun
   const storageKey=`life798:score-exchange:${account.id}`
   const createRequestId=()=>globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
   const [unitScore,setUnitScore]=useState<100|1000>(account.availableScore>=1000?1000:100),[quantity,setQuantity]=useState(1),[requestId,setRequestId]=useState(()=>sessionStorage.getItem(storageKey)||createRequestId()),[busy,setBusy]=useState(false),[error,setError]=useState(''),[reviewRequired,setReviewRequired]=useState(false)
+  const [target,setTarget]=useState<{merchantId:string;name:string;source:'wallet'|'configured'}|null>(null),[targetLoading,setTargetLoading]=useState(true),[targetError,setTargetError]=useState(''),[targetAttempt,setTargetAttempt]=useState(0)
   const score=unitScore*quantity,maxQuantity=Math.max(1,Math.floor(account.availableScore/unitScore))
   useEffect(()=>{sessionStorage.setItem(storageKey,requestId)},[requestId,storageKey])
+  useEffect(()=>{
+    let active=true
+    setTarget(null);setTargetError('')
+    if(account.pendingExchange){setTargetLoading(false);return}
+    setTargetLoading(true)
+    void api<{target:NonNullable<typeof target>}>(`${endpoint}/target`).then(result=>{if(active)setTarget(result.target)}).catch(e=>{if(active)setTargetError((e as Error).message)}).finally(()=>{if(active)setTargetLoading(false)})
+    return()=>{active=false}
+  },[account.id,account.pendingExchange,api,endpoint,targetAttempt])
   const clearIntent=()=>{sessionStorage.removeItem(storageKey);setRequestId(createRequestId())}
-  const submit=async()=>{if(!account.pendingExchange&&!confirm(`确定把 ${score} 积分兑换到 ${account.name} 的当前钱包吗？兑换成功后不可撤销。`))return;setBusy(true);setError('');setReviewRequired(false);try{const intent=account.pendingExchange?{reconcileOnly:true}:{confirmNew:true};const result=await api<any>(endpoint,{method:'POST',body:JSON.stringify({score,requestId,...intent})});if(result.pending||result.ok!==true){setError(result.message||'兑换已受理，正在等待官方账单核验，请勿重复兑换');setReviewRequired(true);return}sessionStorage.removeItem(storageKey);await onDone(result.message||`${score} 积分已兑换到钱包`)}catch(e){const problem=e as Error&{code?:string};if(problem.code==='EXCHANGE_STATE_CHANGED'){sessionStorage.removeItem(storageKey);await onDone(problem.message);return}setError(problem.message);setReviewRequired(problem.code==='EXCHANGE_REVIEW_REQUIRED'||problem.code==='EXCHANGE_PENDING');if(problem.code==='EXCHANGE_REJECTED')clearIntent()}finally{setBusy(false)}}
+  const submit=async()=>{
+    if(!account.pendingExchange&&(!target||targetLoading||!confirm(`确定把 ${score} 积分兑换到 ${account.name} 在「${target.name}」的钱包吗？兑换成功后不可撤销。`)))return
+    setBusy(true);setError('');setReviewRequired(false)
+    try{
+      const intent=account.pendingExchange?{reconcileOnly:true}:{confirmNew:true,merchantId:target!.merchantId}
+      const result=await api<any>(endpoint,{method:'POST',body:JSON.stringify({score,requestId,...intent})})
+      if(result.pending||result.ok!==true){setError(result.message||'兑换已受理，正在等待官方账单核验，请勿重复兑换');setReviewRequired(true);return}
+      sessionStorage.removeItem(storageKey);await onDone(result.message||`${score} 积分已兑换到钱包`)
+    }catch(e){
+      const problem=e as Error&{code?:string}
+      if(problem.code==='EXCHANGE_STATE_CHANGED'){sessionStorage.removeItem(storageKey);await onDone(problem.message);return}
+      setError(problem.message);setReviewRequired(problem.code==='EXCHANGE_REVIEW_REQUIRED'||problem.code==='EXCHANGE_PENDING')
+      if(problem.code==='EXCHANGE_REJECTED')clearIntent()
+      if(problem.code==='EXCHANGE_TARGET_CHANGED'||problem.code==='EXCHANGE_TARGET_UNAVAILABLE'){clearIntent();setTarget(null);setTargetAttempt(value=>value+1)}
+    }finally{setBusy(false)}
+  }
   const release=async()=>{if(!releaseEndpoint||!confirm('只有在官方账单与积分记录中确认上一笔没有成功、没有扣分时才能解除。错误解除后再次兑换可能重复扣分，确定继续吗？'))return;setBusy(true);setError('');try{const result=await api<any>(releaseEndpoint,{method:'POST',body:JSON.stringify({confirmNoOfficialRecord:true})});await onDone(result.message)}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
-  return <div className="modal-backdrop"><section className="modal score-exchange-modal"><button className="modal-close" onClick={onClose}><X/></button><span className="eyebrow"><WalletCards/> 钱包兑换</span><h2>积分兑换至钱包</h2><p className="muted">{account.name} · 可用 {account.availableScore} 积分 · 兑换后按 1000:1 增加钱包余额。</p><div className="exchange-tiers">{([100,1000] as const).map(value=><button key={value} className={unitScore===value?'active':''} disabled={busy||account.pendingExchange||account.availableScore<value} onClick={()=>{setUnitScore(value);setQuantity(1)}}><b>{value}</b><span>积分 / 份</span><small>≈ {money(value/1000)}</small></button>)}</div><label className="exchange-quantity">兑换份数<input type="number" inputMode="numeric" min="1" max={maxQuantity} value={quantity} disabled={busy||account.pendingExchange} onChange={e=>setQuantity(Math.max(1,Math.min(maxQuantity,Math.trunc(Number(e.target.value)||1))))}/><small>本次合计 {score} 积分，预计进入钱包 {money(score/1000)}</small></label><p className="risk"><CircleAlert/>{account.pendingExchange?'上一笔兑换仍在核验中，本次操作只会核验原记录，不会再次扣分。':'与最新版客户端一致：选择 100 / 1000 基础档位并填写份数；例如 100 × 3 会在一次请求中兑换 300 积分。只有官方账单状态为已完成才判定成功。'}</p>{error&&<div className="inline-error"><CircleAlert/>{error}</div>}{reviewRequired&&(releaseEndpoint?<button className="danger wide" disabled={busy} onClick={release}><CircleAlert/>已核对官方无扣分，解除兑换锁</button>:<p className="risk"><CircleAlert/>结果不确定时系统会锁定重复兑换，请联系管理员核对官方记录。</p>)}<button className="primary wide" disabled={busy||(!account.pendingExchange&&account.availableScore<score)} onClick={submit}>{busy?<LoaderCircle className="spin"/>:<WalletCards/>}{busy?'正在兑换并核验':account.pendingExchange?'核验上一笔兑换':`确认兑换 ${score} 积分`}</button></section></div>
+  return <div className="modal-backdrop"><section className="modal score-exchange-modal"><button className="modal-close" onClick={onClose}><X/></button><span className="eyebrow"><WalletCards/> 钱包兑换</span><h2>积分兑换至钱包</h2><p className="muted">{account.name} · 可用 {account.availableScore} 积分 · 兑换后按 1000:1 增加钱包余额。</p>
+    {!account.pendingExchange&&<div aria-live="polite">
+      {targetLoading?<p className="muted">正在核对兑换商家…</p>:target&&<p>兑换到账：<b>{account.name} · {target.name}</b>{target.source==='configured'&&<small className="muted"> · 当前尚无钱包，将向该商家提交兑换，以官方到账结果为准。</small>}</p>}
+      {targetError&&<><div className="inline-error"><CircleAlert/>{targetError}</div><button disabled={busy||targetLoading} onClick={()=>setTargetAttempt(value=>value+1)}>重新查询兑换商家</button></>}
+    </div>}
+    <div className="exchange-tiers">{([100,1000] as const).map(value=><button key={value} className={unitScore===value?'active':''} disabled={busy||account.pendingExchange||account.availableScore<value} onClick={()=>{setUnitScore(value);setQuantity(1)}}><b>{value}</b><span>积分 / 份</span><small>≈ {money(value/1000)}</small></button>)}</div><label className="exchange-quantity">兑换份数<input type="number" inputMode="numeric" min="1" max={maxQuantity} value={quantity} disabled={busy||account.pendingExchange} onChange={e=>setQuantity(Math.max(1,Math.min(maxQuantity,Math.trunc(Number(e.target.value)||1))))}/><small>本次合计 {score} 积分，预计进入钱包 {money(score/1000)}</small></label><p className="risk"><CircleAlert/>{account.pendingExchange?'上一笔兑换仍在核验中，本次操作只会核验原记录，不会再次扣分。':'与最新版客户端一致：选择 100 / 1000 基础档位并填写份数；例如 100 × 3 会在一次请求中兑换 300 积分。只有官方账单状态为已完成才判定成功。'}</p>{error&&<div className="inline-error"><CircleAlert/>{error}</div>}{reviewRequired&&(releaseEndpoint?<button className="danger wide" disabled={busy} onClick={release}><CircleAlert/>已核对官方无扣分，解除兑换锁</button>:<p className="risk"><CircleAlert/>结果不确定时系统会锁定重复兑换，请联系管理员核对官方记录。</p>)}<button className="primary wide" disabled={busy||(!account.pendingExchange&&(!target||targetLoading||account.availableScore<score))} onClick={submit}>{busy?<LoaderCircle className="spin"/>:<WalletCards/>}{busy?'正在兑换并核验':account.pendingExchange?'核验上一笔兑换':`确认兑换 ${score} 积分`}</button></section></div>
 }
 
 function AccountEditor({account,onClose,onSave}:{account:Account|null;onClose:()=>void;onSave:(v:any)=>void}){

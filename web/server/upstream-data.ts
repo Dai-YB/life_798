@@ -164,11 +164,12 @@ export interface WalletAccount {
   refundEnabled: boolean
 }
 
-/** Parses the active-wallet object at data.aw from /acc/wallet/owner. */
+/** Prefer data.aw; a sole data.eps wallet is unambiguous when aw is absent. */
 export function parseWalletOwner(response: unknown): WalletAccount | null {
   if (!isRecord(response) || !responseSucceeded(response)) return null
   const data = isRecord(response.data) ? response.data : null
-  const wallet = data && isRecord(data.aw) ? data.aw : null
+  const wallet = data && isRecord(data.aw) ? data.aw
+    : data && data.aw == null && Array.isArray(data.eps) && data.eps.length === 1 && isRecord(data.eps[0]) ? data.eps[0] : null
   if (!wallet) return null
 
   const ep = isRecord(wallet.ep) ? wallet.ep : null
