@@ -43,21 +43,11 @@ export function buildLoginBody(phone: string, smsCode: string, cid = '') {
   return { openCode: '', authCode: smsCode, un: phone, cid: cid.trim() }
 }
 
-export function buildWaterStartPath(deviceId: string, paymentType: 91 | 21) {
-  const query = new URLSearchParams({ did: deviceId, upgrade: 'true', ptype: String(paymentType), args: '', rcp: 'false', cnt: '1' })
+export function buildWaterStartPath(deviceId: string) {
+  // Points deduction is controlled by useScore, independently of Alipay signing.
+  // Request wallet settlement once; the upstream decides whether funds suffice.
+  const query = new URLSearchParams({ did: deviceId, upgrade: 'true', ptype: '91', args: '', rcp: 'false', cnt: '1' })
   return `/dev/start?${query}`
-}
-
-/**
- * The device start endpoint may time out after the machine has already begun
- * dispensing. Only an explicit upstream business failure is safe to retry with
- * Alipay passwordless; an absent/malformed response must be reconciled instead
- * of sending a second start command.
- */
-export function shouldFallbackToAlipay(response: unknown) {
-  if (!response || typeof response !== 'object' || !('code' in response)) return false
-  const code = Number((response as { code: unknown }).code)
-  return Number.isFinite(code) && code !== 0 && code !== -99
 }
 
 export function buildScoreExchangeBody(endpointId: string, score: number) {
@@ -212,9 +202,9 @@ export const upstream = {
     if (demo) return { code: 0, data: { useScore: Number(enabled) } }
     return request('/acc/upt', { method: 'POST', body: { useScore: Number(enabled) }, token: account.appToken, applicationType: '1,1' })
   },
-  async startWater(account: AccountSecret, deviceId: string, paymentType: 91 | 21) {
-    if (demo) return { code: 0, data: { deviceId, paymentType } }
-    return request(buildWaterStartPath(deviceId, paymentType), { token: account.appToken, applicationType: '1,1' })
+  async startWater(account: AccountSecret, deviceId: string) {
+    if (demo) return { code: 0, data: { deviceId, paymentType: 91 } }
+    return request(buildWaterStartPath(deviceId), { token: account.appToken, applicationType: '1,1' })
   },
   async stopWater(account: AccountSecret, deviceId: string) {
     if (demo) return { code: 0, data: { deviceId, payment: 0.18, waterMl: 720, score: 180 } }

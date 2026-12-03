@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import { acknowledgeScoreExchangeReminder, accountSecret, allAccounts, db, getAccountById, getAccountByPhone, INITIAL_ACCESS_CODE, maskPhone, publicAccount, refreshScoreExchangeReminder, seedDemo, setLoginValidity, upsertAccount } from './db.js'
 import { credentialGeneration, hashAccessCode, newToken, safeEqual, sessionTokenHash, verifyAccessCode } from './crypto.js'
-import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, shouldFallbackToAlipay, upstream } from './upstream.js'
+import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, upstream } from './upstream.js'
 import { parseBillDetail, parseBillList, parseDeviceInput, parseWalletOwner, resolveQrPayload } from './upstream-data.js'
 import { activeTaskIds, forceStopTask, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, isStrongAccessCode, recordLoginFailure, recordSmsSend, rejectIfCoolingDown, rejectIfSmsLimited } from './security.js'
@@ -670,7 +670,7 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
   }
   const fail = (status: number, message: string, details: Record<string, unknown> = {}) => {
     db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='starting'`).run(Date.now(), JSON.stringify({ message, ...details }), sessionId)
-    return res.status(status).json({ error: message })
+    return res.status(status).json({ error: message, ...(typeof details.code === 'number' ? { upstreamCode: details.code } : {}) })
   }
   try {
     const statusResponse = await upstream.deviceStatus(account, deviceId)
@@ -702,27 +702,27 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
     // apply points to a device bill. Fail closed here: continuing after an
     // unconfirmed preference update could charge the wallet/cash unexpectedly.
     if (deduction?.code !== 0) return fail(502, deduction?.msg || '无法确认积分自动抵扣，已取消本次取水')
-    let paymentType: 91 | 21 = 91
+    const paymentType = 91
     const attemptedAt = Date.now()
     const marked = db.prepare(`UPDATE water_sessions SET result=? WHERE id=? AND status='starting'`).run(JSON.stringify({ baselineBillIds, baselineCaptured, paymentType, startAttemptedAt: attemptedAt }), sessionId)
     if (!marked.changes) return res.status(409).json({ error: '启动前检查状态已变化，未向设备发送启动请求，请刷新后重试' })
     startAttempted = true
-    let response = await upstream.startWater(account, deviceId, paymentType)
-    if (shouldFallbackToAlipay(response)) {
-      paymentType = 21
-      const markedFallback = db.prepare(`UPDATE water_sessions SET result=? WHERE id=? AND status='starting'`).run(JSON.stringify({ baselineBillIds, baselineCaptured, paymentType, startAttemptedAt: attemptedAt, fallbackAttemptedAt: Date.now() }), sessionId)
-      if (!markedFallback.changes) return res.status(409).json({ error: '首次启动后的作业状态已变化，已取消支付宝回退，请检查设备状态' })
-      response = await upstream.startWater(account, deviceId, paymentType)
-    }
+    const response = await upstream.startWater(account, deviceId)
+    // An incomplete response does not establish rejection: the machine may
+    // already be running. Preserve the existing reconciliation path and lock.
+    if (typeof response?.code !== 'number' || !Number.isFinite(response.code)) throw new Error('钱包启动响应不完整，正在核验设备状态')
     if (response?.code === -99) {
       setLoginValidity(account.id, 'app', false)
       return fail(409, '用水登录已过期，请联系管理员重新验证', { code: response?.code })
     }
-    if (response?.code !== 0) return fail(502, response?.msg || '设备启动失败，请检查钱包或支付宝免密支付状态', { code: response?.code })
+    // Do not replace a wallet rejection with a second Alipay start/error.
+    // Keep the original reason so callers can distinguish insufficient funds
+    // from an upstream account/device restriction.
+    if (response.code !== 0) return fail(502, response.msg || '钱包取水未获上游接受，请确认可用积分、当前设备的钱包余额或账号状态', { code: response.code, paymentType })
     const result = { baselineBillIds, baselineCaptured, paymentType, scoreDeductionConfirmed: true, startAttemptedAt: attemptedAt, startAcceptedAt: Date.now() }
     const accepted = db.prepare(`UPDATE water_sessions SET status='running',result=? WHERE id=? AND status='starting'`).run(JSON.stringify(result), sessionId)
     if (!accepted.changes) return res.status(409).json({ error: '取水作业状态已经变化，请检查设备状态' })
-    return res.json({ ok: true, sessionId, paymentType, message: `设备已启动，积分自动抵扣已确认${paymentType === 21 ? '，钱包不可用后已切换支付宝免密' : '，优先使用钱包结算'}` })
+    return res.json({ ok: true, sessionId, paymentType, message: '设备已启动，积分自动抵扣已确认，使用钱包结算' })
   } catch (error) {
     // Failures in preflight/status/preference calls happen before any device
     // start request exists, so they are safe to release immediately. Treating

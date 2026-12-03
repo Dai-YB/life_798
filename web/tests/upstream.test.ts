@@ -10,7 +10,6 @@ import {
   normalizeDeviceId,
   normalizeLoginResponse,
   parseDeviceStatus,
-  shouldFallbackToAlipay,
   todayCompletedCounts
 } from '../server/upstream.js'
 
@@ -21,19 +20,9 @@ describe('latest upstream request shapes', () => {
   })
 
   it('freezes the verified water start, stop and status query parameters', () => {
-    expect(buildWaterStartPath('460088696945', 91)).toBe('/dev/start?did=460088696945&upgrade=true&ptype=91&args=&rcp=false&cnt=1')
-    expect(buildWaterStartPath('460088696945', 21)).toContain('ptype=21')
+    expect(buildWaterStartPath('460088696945')).toBe('/dev/start?did=460088696945&upgrade=true&ptype=91&args=&rcp=false&cnt=1')
     expect(buildWaterStopPath('dev/with space')).toBe('/dev/end?did=dev%2Fwith%20space&rcp=false')
     expect(buildDeviceStatusPath('dev/with space')).toBe('/ui/app/dev/status?did=dev%2Fwith%20space&more=false')
-  })
-
-  it('falls back to Alipay only after an explicit wallet business failure', () => {
-    expect(shouldFallbackToAlipay({ code: 400, msg: '余额不足' })).toBe(true)
-    expect(shouldFallbackToAlipay({ code: '12', msg: '积分或钱包不足' })).toBe(true)
-    expect(shouldFallbackToAlipay({ code: 0 })).toBe(false)
-    expect(shouldFallbackToAlipay({ code: -99 })).toBe(false)
-    expect(shouldFallbackToAlipay(undefined)).toBe(false)
-    expect(shouldFallbackToAlipay({ msg: '响应不完整' })).toBe(false)
   })
 
   it('builds the verified score-to-wallet payload for v1.3.10 base-tier quantities', () => {
