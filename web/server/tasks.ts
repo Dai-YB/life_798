@@ -1,13 +1,13 @@
 import cron from 'node-cron'
-import { accountSecret, allAccounts, db, getAccountById, refreshScoreExchangeReminder, setLoginValidity, type AccountRow } from './db.js'
+import { accountSecret, allAccounts, db, getAccountById, refreshScoreExchangeReminder, setScoreLoginValidity, type AccountRow } from './db.js'
+import { hasScoreAccess, scoreSources } from './login-state.js'
 import { availableScore, ScoreThrottleError, SSV_VIDEO_MISSION_ID, shanghaiWeekday, upstream } from './upstream.js'
 import { planMissions, type PlatformData } from './task-plan.js'
 import { ScoreGatePauseError, ScoreSubmissionGate } from './score-rate-gate.js'
-import { syncAccountSnapshot } from './sync.js'
+import { claimJournal, confirmedRounds, pendingCheck, shanghaiDay, verifyCheck, type Claim } from './task-evidence.js'
 
 const active = new Set<number>()
 const activeControls = new Map<number, { runId: number; pauseController: AbortController; forceController: AbortController }>()
-const shanghaiDay = (value = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date(value))
 const defaultTaskCron = '15 9 * * *'
 const taskTimezone = 'Asia/Shanghai'
 type TaskSource = 'manual' | 'schedule' | 'recovery'
@@ -136,7 +136,7 @@ function checkReadThrottle(response: any) {
   if (response?.code === -98) throw new ScoreThrottleError('读取任务时受到频控，暂不提交')
 }
 
-export function runTasks(accountId: number, source: TaskSource = 'manual') {
+export function runTasks(accountId: number, source: TaskSource = 'manual', verifyRunId?: number) {
   if (active.has(accountId)) throw new Error('该账号的任务正在执行')
   if (active.size > 0) throw new Error('另一个账号的积分任务正在执行；多账号按顺序串行处理')
   const row = getAccountById(accountId)
@@ -145,6 +145,8 @@ export function runTasks(accountId: number, source: TaskSource = 'manual') {
   const now = Date.now()
   let cooldown = db.prepare('SELECT retry_after,resume_count,resume_day FROM task_rate_cooldowns WHERE account_id=?').get(accountId) as { retry_after: number; resume_count: number; resume_day: string } | undefined
   const today = shanghaiDay(now)
+  const check = pendingCheck(accountId, today)
+  if (verifyRunId !== undefined && check?.run_id !== verifyRunId) throw new Error('该记录已核验、已跨日或缺少提交基线，未重新发送任务')
   if (cooldown && cooldown.resume_day !== today) {
     db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
     cooldown = undefined
@@ -155,21 +157,26 @@ export function runTasks(accountId: number, source: TaskSource = 'manual') {
     const minutes = Math.max(1, Math.ceil((cooldown.retry_after - now) / 60_000))
     throw new Error(`上游频控保护中，请约 ${minutes} 分钟后再试`)
   }
-  const insert = db.transaction(() => {
+  const runId = db.transaction(() => {
     const tokenRefresh = db.prepare('SELECT 1 FROM token_refresh_locks l JOIN accounts a ON a.phone=l.phone WHERE a.id=?').get(accountId)
     if (tokenRefresh) throw new Error('该账号正在更新登录状态，请稍后运行积分任务')
     const waterActive = db.prepare(`SELECT 1 FROM water_sessions WHERE account_id=? AND status IN ('starting','running','stopping','reconciling','settlement_pending')`).get(accountId)
     if (waterActive) throw new Error('该账号正在取水或核验账单，请稍后运行积分任务')
     const exchangeActive = db.prepare("SELECT 1 FROM score_exchanges WHERE account_id=? AND status IN ('preparing','pending')").get(accountId)
     if (exchangeActive) throw new Error('该账号正在兑换积分或核验兑换账单，请稍后运行积分任务')
-    return db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,pause_requested,started_at) VALUES(?,?,?,?,?,?,0,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', Date.now())
+    if (check) {
+      const result = db.prepare(`UPDATE task_runs SET status='running',progress=90,message='仅核验已发送的请求，不重复领取',pause_requested=0,finished_at=NULL
+        WHERE id=? AND account_id=? AND status<>'running'`).run(check.run_id, accountId)
+      if (!result.changes) throw new Error('任务状态已变化，请刷新后重试')
+      return check.run_id
+    }
+    return Number(db.prepare(`INSERT INTO task_runs(account_id,status,source,progress,message,log,pause_requested,started_at) VALUES(?,?,?,?,?,?,0,?)`).run(accountId, 'running', source, 2, '正在读取任务', '[]', now).lastInsertRowid)
   })()
-  const runId = Number(insert.lastInsertRowid)
   const pauseController = new AbortController()
   const forceController = new AbortController()
   active.add(accountId)
   activeControls.set(accountId, { runId, pauseController, forceController })
-  return executeTasks(row, runId, pauseController, forceController)
+  return executeTasks(row, runId, today, pauseController, forceController, check)
 }
 
 class TaskPauseError extends Error {
@@ -179,13 +186,12 @@ class TaskPauseError extends Error {
   }
 }
 
-async function executeTasks(row: AccountRow, runId: number, pauseController: AbortController, forceController: AbortController) {
+async function executeTasks(row: AccountRow, runId: number, day: string, pauseController: AbortController, forceController: AbortController, check: ReturnType<typeof pendingCheck>) {
   const accountId = row.id
   const logs: string[] = []
-  const update = (progress: number, message: string, gained = 0) => db.prepare("UPDATE task_runs SET progress=?,message=?,gained=?,log=? WHERE id=? AND status='running'").run(progress, message, gained, JSON.stringify(logs), runId)
+  const update = (progress: number, message: string) => db.prepare("UPDATE task_runs SET progress=?,message=?,log=? WHERE id=? AND status='running'").run(progress, message, JSON.stringify(logs), runId)
   let gained = 0
   let accepted = 0, rejected = 0, skipped = 0, unresolved = 0
-  let writeUncertain = false
   let rateLimitedUntil = 0
   let rateLimitResumeCount = 0
   let pauseRequested = false
@@ -193,15 +199,10 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
   const deadline = Date.now() + taskDeadlineMs
   // useApp flags of platforms whose token upstream rejected (-99) during this run.
   const expiredPlatforms = new Set<boolean>()
-  const markPlatformExpired = (useApp: boolean) => {
-    setLoginValidity(accountId, useApp ? 'app' : 'user', false)
-    if (expiredPlatforms.has(useApp)) return
-    expiredPlatforms.add(useApp)
-    logs.push(`${useApp ? '用水端' : '积分端'}登录已失效，跳过该端剩余任务，请重新验证`)
-  }
   const isPauseRequested = () => pauseController.signal.aborted || forceController.signal.aborted || !!(db.prepare('SELECT pause_requested FROM task_runs WHERE id=?').get(runId) as { pause_requested: number } | undefined)?.pause_requested
   const notePause = () => {
-    if (!pauseLogged) logs.push('管理员已请求暂停；停止后续领取，并核验已经提交的结果')
+    forceController.signal.throwIfAborted()
+    if (!pauseLogged) logs.push('已收到安全暂停请求；停止后续领取，并核验已经提交的结果')
     pauseLogged = true
     pauseRequested = true
     db.prepare('UPDATE task_rate_cooldowns SET auto_resume=0,updated_at=? WHERE account_id=?').run(Date.now(), accountId)
@@ -227,46 +228,63 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
       logs.push('该账号今日已多次受到上游频控，停止继续请求；次日定时计划会从未完成进度继续')
     }
   }
+  const finish = db.transaction((status: string, message: string, confirmed: number) => {
+    forceController.signal.throwIfAborted()
+    logs.push(message)
+    const changed = db.prepare(`UPDATE task_runs SET status=?,progress=CASE WHEN ?='paused' THEN progress ELSE 100 END,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
+      .run(status, status, confirmed, message, JSON.stringify(logs), Date.now(), runId)
+    if (changed.changes && confirmed > 0 && !upstream.demo) {
+      db.prepare('UPDATE task_score_checks SET confirmed_at=? WHERE run_id=? AND confirmed_at IS NULL').run(Date.now(), runId)
+    }
+  })
   try {
+    if (check) {
+      const prior = db.prepare('SELECT log FROM task_runs WHERE id=?').pluck().get(runId)
+      try { logs.push(...JSON.parse(String(prior)).slice(-150)) } catch { /* Historical logs are not proof. */ }
+      logs.push('只读核验原任务，未发送领取请求')
+      const confirmed = await verifyCheck(check, forceController.signal, logs)
+      forceController.signal.throwIfAborted()
+      if (isPauseRequested()) notePause()
+      if (!confirmed) db.prepare('UPDATE task_rate_cooldowns SET auto_resume=0 WHERE account_id=?').run(accountId)
+      if (pauseRequested) finish('paused', confirmed ? '已安全暂停，已发请求已核对' : '已安全暂停，已发请求待核验', confirmed)
+      else if (!confirmed) finish('pending', '进度、对应流水或余额仍待核验，不重复提交', 0)
+      else if (check.partial) finish('partial', '已核对已发请求，本轮未全部完成', confirmed)
+      else finish('success', '进度、对应流水和余额已核对', confirmed)
+      return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
+    }
     const account = accountSecret(row)
     const platforms: PlatformData[] = []
-    // 与客户端一致：优先使用用水端 token，再以积分端 token 补充任务与完成状态。
-    if (account.appToken || upstream.demo) {
-      try {
-        const rsp = await upstream.taskData(account, true, forceController.signal)
-        checkReadThrottle(rsp)
-        if (rsp?.code === 0) {
-          setLoginValidity(accountId, 'app', true)
-          platforms.push({ useApp: true, label: '用水端', data: rsp.data })
-        } else if (rsp?.code === -99) {
-          setLoginValidity(accountId, 'app', false)
-          logs.push('用水端：登录已过期')
-        } else logs.push(`用水端：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
-      } catch (e) {
-        if (e instanceof ScoreThrottleError) throw e
-        logs.push(`用水端：${String((e as Error).message)}`)
-      }
+    const sources = upstream.demo ? [true] : scoreSources(account)
+    const labelFor = (useApp: boolean) => useApp ? 'App 积分' : '旧积分'
+    const markPlatformExpired = (useApp: boolean, checkedAt: number) => {
+      if (expiredPlatforms.has(useApp) || forceController.signal.aborted) return
+      setScoreLoginValidity(account, useApp, false, checkedAt)
+      expiredPlatforms.add(useApp)
+      logs.push(`${labelFor(useApp)}登录已失效，跳过该端剩余任务，请先核验登录状态`)
     }
-    stopBeforeFirstWrite()
-    if (account.userToken || upstream.demo) {
+    if (!sources.length) throw new Error('没有可用的积分登录，请先核验登录状态')
+    // A safe pause may cancel preflight reads, never a claim already in flight.
+    const preflight = AbortSignal.any([pauseController.signal, forceController.signal])
+    for (const useApp of sources) {
+      stopBeforeFirstWrite()
+      const checkedAt = Date.now(), label = labelFor(useApp)
       try {
-        const rsp = await upstream.taskData(account, false, forceController.signal)
+        const rsp = await upstream.taskData(account, useApp, preflight)
+        stopBeforeFirstWrite()
         checkReadThrottle(rsp)
         if (rsp?.code === 0) {
-          setLoginValidity(accountId, 'user', true)
-          platforms.push({ useApp: false, label: '积分端', data: rsp.data })
-        } else if (rsp?.code === -99) {
-          setLoginValidity(accountId, 'user', false)
-          logs.push('积分端：登录已过期')
-        } else logs.push(`积分端：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
+          setScoreLoginValidity(account, useApp, true, checkedAt)
+          platforms.push({ useApp, label, data: rsp.data })
+        } else if (rsp?.code === -99) markPlatformExpired(useApp, checkedAt)
+        else logs.push(`${label}：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
       } catch (e) {
-        if (e instanceof ScoreThrottleError) throw e
-        logs.push(`积分端：${String((e as Error).message)}`)
+        if (e instanceof ScoreThrottleError || e instanceof TaskPauseError) throw e
+        logs.push(`${label}：${String((e as Error).message)}`)
       }
     }
     stopBeforeFirstWrite()
     if (!platforms.length) throw new Error('没有可读取的任务列表，请查看各端错误')
-    const unavailable = (upstream.demo ? 2 : Number(!!account.appToken) + Number(!!account.userToken)) - platforms.length
+    const unavailable = sources.length - platforms.length
     const knownScores = new Set(platforms.map(platform => availableScore(platform.data)).filter(value => value !== null))
     if (knownScores.size !== 1 || platforms.some(platform => availableScore(platform.data) === null)) {
       const reason = knownScores.size > 1 ? '双端可用积分不一致' : '无法确认执行前的可用积分'
@@ -276,12 +294,25 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
       return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
     }
     const before = [...knownScores][0]
+    const journal = claimJournal(runId, accountId, day, before, platforms)
+    const verifiedRounds = confirmedRounds(accountId, day)
+    const submit = async (claim: Claim) => {
+      forceController.signal.throwIfAborted()
+      if (isPauseRequested()) throw new TaskPauseError()
+      if (claim.at >= deadline || claim.at >= row.auth_until) throw new Error('已达到任务或授权时限，停止提交')
+      journal.beforeSend(claim)
+      const response = await upstream.sendScore(account, claim.refId, claim.parts?.[0] ?? claim.score, claim.useApp, !!claim.dailyBit, forceController.signal)
+      forceController.signal.throwIfAborted()
+      if (!Number.isInteger(response?.code)) throw new Error('积分响应不完整')
+      if (response.code !== 0) journal.rejected()
+      return response
+    }
     const signedMask = platforms.reduce((mask, platform) => mask | Number(platform.data?.accScoreRsp?.daily?.week || 0), 0)
     const dailySource = platforms.find(platform => String(platform.data?.dailyRSP?.adId || '').trim())
     const daily = dailySource?.data?.dailyRSP
     const weekday = shanghaiWeekday()
     const dailyAdId = String(daily?.adId || '').trim()
-    const signedToday = platforms.some(platform => Number(platform.data?.__todayDone?.[dailyAdId] || 0) > 0)
+    const signedToday = verifiedRounds.has(dailyAdId) || platforms.some(platform => Number(platform.data?.__todayDone?.[dailyAdId] || 0) > 0)
     const dailyKnown = dailySource?.data?.__historyComplete === true || /^\d+$/.test(String(dailySource?.data?.accScoreRsp?.daily?.week))
     if (dailyAdId === SSV_VIDEO_MISSION_ID) {
       skipped++
@@ -290,30 +321,32 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
       unresolved++
       logs.push('签到状态未知，暂不提交')
     } else if (dailySource && dailyAdId && !signedToday && (signedMask & (1 << (weekday - 1))) === 0 && row.last_sign_date !== shanghaiDay()) {
-      update(10, '正在签到', gained)
+      update(10, '正在签到')
       const planned = dailyReward(dailySource.data, signedMask, weekday)
+      const parts: number[] = [planned.base, ...planned.rewards.map((reward: { score: number }) => reward.score)]
+      if (!parts.every(value => Number.isSafeInteger(value) && value > 0)) throw new Error('签到奖励分值无效，未提交')
+      const points = parts.reduce((sum, score) => sum + score, 0)
+      let submittedAt = 0
       const rsp = await sendWithAdaptiveRateLimit(
         () => {
-          writeUncertain = true
-          return upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true, forceController.signal)
+          submittedAt = Date.now()
+          return submit({ refId: dailyAdId, useApp: dailySource.useApp, score: points, parts, round: 1, at: submittedAt, dailyBit: 1 << (weekday - 1) })
         },
         logs,
         '每日签到',
         0,
         pauseController.signal
       )
-      if (!Number.isInteger(rsp?.code)) throw new Error('签到响应不完整')
-      writeUncertain = false
+      forceController.signal.throwIfAborted()
       if (rsp.code === 0) {
         accepted++
-        const points = planned.base + planned.rewards.reduce((sum: number, reward: any) => sum + reward.score, 0)
         gained += points; logs.push(`每日签到请求成功，预计 +${points} 分，等待最终核验`)
         planned.rewards.forEach((reward: any) => logs.push(`连签奖励 +${reward.score} 分${reward.description ? `（${reward.description}）` : ''}`))
-        db.prepare('UPDATE accounts SET last_sign_date=? WHERE id=?').run(shanghaiDay(), accountId)
+        db.prepare('UPDATE accounts SET last_sign_date=? WHERE id=?').run(day, accountId)
       } else {
         rejected++
         logs.push(`每日签到失败：${rsp?.msg || rsp?.code}`)
-        if (rsp?.code === -99) markPlatformExpired(dailySource.useApp)
+        if (rsp?.code === -99) markPlatformExpired(dailySource.useApp, submittedAt)
         if (rsp?.code === -98) enterAccountCooldown('每日签到')
       }
       if (isPauseRequested()) notePause()
@@ -327,7 +360,7 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
       skipped++
       logs.push(`视频任务 ${SSV_VIDEO_MISSION_ID} 需广告平台回调确认，已跳过，请在官方客户端完成`)
     }
-    const plan = planMissions(platforms)
+    const plan = planMissions(platforms, verifiedRounds, dailyAdId)
     for (const [id, reason] of plan.deferred) logs.push(`任务 ${id}：${reason}，待核验`)
     unresolved += plan.deferred.size
     const work = rateLimitedUntil || pauseRequested ? [] : plan.work
@@ -343,15 +376,15 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
         if (expiredPlatforms.has(item.useApp)) break
         if (Date.now() >= deadline) throw new Error('任务执行已达到安全时限')
         const label = `${item.platform} · ${item.name} [${item.refId}]（${round}/${item.total}）`
-        update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label, gained)
+        update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label)
         // All score writes, including check-in and missions, share one dynamic
         // global gate because every account leaves through the same server IP.
-        let rsp: any
+        let rsp: any, submittedAt = 0
         try {
           rsp = await sendWithAdaptiveRateLimit(
             () => {
-              writeUncertain = true
-              return upstream.sendScore(account, item.refId, item.score, item.useApp, false, forceController.signal)
+              submittedAt = Date.now()
+              return submit({ refId: item.refId, useApp: item.useApp, round, score: item.score, at: submittedAt })
             },
             logs,
             label,
@@ -365,8 +398,7 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
           }
           throw error
         }
-        if (!Number.isInteger(rsp?.code)) throw new Error(`${label}响应不完整`)
-        writeUncertain = false
+        forceController.signal.throwIfAborted()
         finishedRounds++
         if (rsp.code === 0) {
           accepted++
@@ -375,7 +407,7 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
         } else {
           rejected++
           logs.push(`${label}失败：${rsp?.msg || rsp?.code}`)
-          if (rsp?.code === -99) markPlatformExpired(item.useApp)
+          if (rsp?.code === -99) markPlatformExpired(item.useApp, submittedAt)
         }
         if (rsp?.code === -98) enterAccountCooldown(`${item.platform} · ${item.name}`)
         if (isPauseRequested()) notePause()
@@ -386,66 +418,52 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
         }
       }
     }
-    let verified: number | null = upstream.demo ? before + gained : null
-    if (!upstream.demo) {
-      try {
-        const score = await upstream.accountScore(account, forceController.signal)
-        checkReadThrottle(score)
-        if (score?.code === 0) verified = availableScore(score.data)
-        if (verified === null) logs.push(`积分核验暂不可用${score?.msg ? `：${score.msg}` : ''}`)
-      } catch (error) {
-        if (error instanceof ScoreThrottleError) scoreGate.deferFor(rateLimitRetryMs)
-        logs.push(`积分核验暂不可用：${String((error as Error).message)}`)
-      }
-    }
-    const now = Date.now()
-    if (forceController.signal.aborted) throw new TaskPauseError()
-    if (isPauseRequested()) notePause()
-    const delta = verified === null ? null : verified - before
-    const confirmed = delta === gained && accepted > 0 ? gained : 0
+    forceController.signal.throwIfAborted()
+    let confirmed = 0
     logs.push(`请求受理 ${accepted}，拒绝 ${rejected}，平台跳过 ${skipped} 项，进度待核验 ${unresolved} 项，读取失败 ${unavailable} 端`)
-    logs.push(`预计 +${gained} 分；可用积分 ${before} → ${verified ?? '未知'}，余额变化 ${delta ?? '未知'}`)
-    if (verified !== null) {
-      // Real daily totals come from the ledger, not a balance delta which may already be synced.
+    if (upstream.demo && accepted) {
+      const now = Date.now(), verified = before + gained
+      confirmed = gained
       const current = getAccountById(accountId)
       const prior = current?.last_score_sync && shanghaiDay(current.last_score_sync) === shanghaiDay(now) ? current.today_gained : 0
-      db.prepare('UPDATE accounts SET available_score=?,today_gained=?,last_score_sync=?,updated_at=? WHERE id=?').run(verified, upstream.demo ? prior + confirmed : prior, now, now, accountId)
+      db.prepare('UPDATE accounts SET available_score=?,today_gained=?,last_score_sync=?,updated_at=? WHERE id=?').run(verified, prior + confirmed, now, now, accountId)
       refreshScoreExchangeReminder(accountId, verified)
-      if (confirmed > 0 && upstream.demo) db.prepare(`INSERT OR IGNORE INTO ledger(account_id,external_id,kind,title,score_change,occurred_at,details) VALUES(?,?,?,?,?,?,?)`).run(accountId, `task-${runId}`, 'score', '每日积分任务（演示）', confirmed, now, JSON.stringify({ runId, demo: true }))
-      if (!upstream.demo) {
-        try {
-          const snapshot = await syncAccountSnapshot(accountId, { wallet: false, bills: false, scores: true, force: true })
-          if (snapshot.errors.length) logs.push('部分积分流水同步失败，请稍后核对')
-        }
-        catch (error) { logs.push(`积分流水同步待重试：${String((error as Error).message)}`) }
-      }
+      db.prepare(`INSERT OR IGNORE INTO ledger(account_id,external_id,kind,title,score_change,occurred_at,details) VALUES(?,?,?,?,?,?,?)`).run(accountId, `task-${runId}`, 'score', '每日积分任务（演示）', confirmed, now, JSON.stringify({ runId, demo: true }))
+    } else if (accepted) {
+      update(90, '正在核验任务进度、对应流水和可用余额')
+      db.prepare('UPDATE task_score_checks SET partial=? WHERE run_id=?').run(Number(!!(pauseRequested || rejected || unresolved || unavailable)), runId)
+      const intent = pendingCheck(accountId, day)
+      if (!intent || intent.run_id !== runId) throw new Error('缺少本轮核验基线')
+      confirmed = await verifyCheck(intent, forceController.signal, logs)
     }
     if (forceController.signal.aborted) throw new TaskPauseError()
     if (isPauseRequested()) notePause()
     if (!pauseRequested && !rateLimitedUntil) db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
-    const [status, message] = pauseRequested ? ['paused', '已安全暂停，请核对已提交结果']
+    const [status, message] = pauseRequested ? ['paused', accepted && !confirmed ? '已安全暂停，已发请求待核验' : '已安全暂停']
       : rateLimitedUntil ? ['pending', '受到频控，等待冷却']
       : !accepted && rejected ? ['failed', '本轮提交全部被拒绝']
-      : delta === null || delta !== gained ? ['pending', '预计积分与余额变化尚未核对一致']
+      : accepted && !confirmed ? ['pending', '进度、对应流水或余额待核验，不重复提交']
       : !accepted && (unresolved || unavailable) ? ['pending', '任务进度不完整，暂不重复提交']
       : rejected || unresolved || unavailable ? ['partial', '部分完成，请查看未完成原因']
-      : accepted ? ['success', '可执行任务完成，余额变化已核对']
+      : accepted ? ['success', upstream.demo ? '演示任务完成' : '进度、对应流水和余额已核对']
       : skipped ? ['skipped', '无其他可执行任务，视频需平台确认']
       : ['success', '今日无待执行任务']
-    logs.push(message)
-    db.prepare(`UPDATE task_runs SET status=?,progress=CASE WHEN ?='paused' THEN progress ELSE 100 END,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
-      .run(status, status, confirmed, message, JSON.stringify(logs), Date.now(), runId)
+    finish(status, message, confirmed)
   } catch (error) {
+    // A stopped run can already be under read-only verification by a new controller.
+    if (forceController.signal.aborted) return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
     const paused = error instanceof TaskPauseError || error instanceof ScoreGatePauseError || isPauseRequested()
     const throttled = error instanceof ScoreThrottleError
     if (throttled) scoreGate.deferFor(rateLimitRetryMs)
-    const pending = throttled || writeUncertain || accepted > 0
-    const message = paused ? '已安全暂停，可从最新进度重新执行' : (error as Error).message + (pending ? '；请先核验，勿重复提交' : '')
+    const submitted = !!pendingCheck(accountId, day)
+    const pending = throttled || submitted || accepted > 0
+    if (submitted) db.prepare('UPDATE task_rate_cooldowns SET auto_resume=0 WHERE account_id=?').run(accountId)
+    const message = paused ? (submitted ? '已安全暂停，已发请求待核验' : '已安全暂停') : (error as Error).message + (pending ? '；请先核验，勿重复提交' : '')
     if (paused) notePause()
     else logs.push(message)
     db.prepare(`UPDATE task_runs SET status=?,gained=0,message=?,log=?,finished_at=? WHERE id=? AND status='running'`).run(paused ? 'paused' : pending ? 'pending' : 'failed', message, JSON.stringify(logs), Date.now(), runId)
   } finally {
-    if (activeControls.get(accountId)?.runId === runId) {
+    if (activeControls.get(accountId)?.forceController === forceController) {
       activeControls.delete(accountId)
       active.delete(accountId)
     }
@@ -549,9 +567,7 @@ async function runScheduledAccounts(accounts: AccountRow[], concurrency: number,
 export function runAllTasks(source: TaskSource = 'manual'): Promise<TaskBatchResult> {
   if (batchPromise) throw new Error('批量积分任务正在执行')
   const startedAt = Date.now()
-  const accounts = allAccounts().filter(account => account.enabled && account.auto_tasks && account.auth_until > startedAt && (
-    upstream.demo || (!!account.app_token && account.app_login_valid !== 0) || (!!account.user_token && account.user_login_valid !== 0)
-  ))
+  const accounts = allAccounts().filter(account => account.enabled && account.auto_tasks && account.auth_until > startedAt && (upstream.demo || hasScoreAccess(account)))
   const promise = (async () => {
     try {
       const result = await runScheduledAccounts(accounts, taskConcurrency(), source, startedAt)
@@ -574,7 +590,7 @@ async function resumeCooledAccounts() {
     WHERE retry_after<=? AND resume_day=? AND resume_count<=? AND auto_resume=1
     ORDER BY retry_after,account_id`).all(now, today, maxAutomaticResumesPerDay) as Array<{ account_id: number }>).map(row => row.account_id))
   if (!ids.size) return
-  const accounts = allAccounts().filter(account => ids.has(account.id) && account.enabled && account.auto_tasks && account.auth_until > now)
+  const accounts = allAccounts().filter(account => ids.has(account.id) && account.enabled && account.auto_tasks && account.auth_until > now && (upstream.demo || hasScoreAccess(account)))
   if (!accounts.length) return
   const startedAt = Date.now()
   const promise = (async () => {

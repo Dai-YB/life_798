@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { accountSecret, db, getAccountById, refreshScoreExchangeReminder, setLoginValidity } from './db.js'
+import { accountSecret, db, getAccountById, refreshScoreExchangeReminder, setLoginValidity, setScoreLoginValidity, type AccountRow, type AccountSecret } from './db.js'
 import {
   estimateWaterMl,
   parseBillDetail,
@@ -10,10 +10,9 @@ import {
   type BillListRecord,
   type ScoreRecord
 } from './upstream-data.js'
-import { upstream } from './upstream.js'
+import { availableScore, ScoreThrottleError, upstream } from './upstream.js'
+import { scoreChannel, scoreSources, type LoginChannel } from './login-state.js'
 import { waterBillOwner, type WaterBillSession } from './water-bill-matching.js'
-
-type LoginPlatform = 'user' | 'app'
 
 export interface SyncAccountOptions {
   /** Reserved for callers that bypass an outer freshness cache. In-flight work is still shared. */
@@ -51,9 +50,9 @@ export interface SettlementResult {
   estimatedWater: true
 }
 
-type LoginObservation = { success: boolean; expired: boolean }
+type LoginObservations = Partial<Record<LoginChannel, boolean>>
 
-const snapshotInflight = new Map<string, Promise<SyncAccountResult>>()
+const snapshotInflight = new Map<string, { app: string; user: string; pending: Promise<SyncAccountResult> }>()
 const snapshotConcurrency = Math.min(4, Math.max(1, Number.parseInt(process.env.SYNC_CONCURRENCY || '2', 10) || 2))
 let snapshotActive = 0
 const snapshotWaiters: Array<() => void> = []
@@ -63,8 +62,21 @@ const insertLedger = db.prepare(`
   ) VALUES(?,?,?,?,?,?,?,?,?)
 `)
 
-async function withSnapshotSlot<T>(work: () => Promise<T>) {
-  if (snapshotActive >= snapshotConcurrency) await new Promise<void>(resolve => snapshotWaiters.push(resolve))
+async function withSnapshotSlot<T>(work: () => Promise<T>, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  if (snapshotActive >= snapshotConcurrency) await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      const index = snapshotWaiters.indexOf(grant)
+      if (index >= 0) snapshotWaiters.splice(index, 1)
+      reject(signal?.reason)
+    }
+    const grant = () => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }
+    snapshotWaiters.push(grant)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
   snapshotActive++
   try { return await work() }
   finally {
@@ -80,20 +92,39 @@ function responseCode(response: unknown) {
   return Number.isFinite(code) ? code : null
 }
 
-function observe(observations: Record<LoginPlatform, LoginObservation>, platform: LoginPlatform, response: unknown) {
+function observe(observations: LoginObservations, platform: LoginChannel, response: unknown) {
   const code = responseCode(response)
-  if (code === -99) observations[platform].expired = true
-  else if (code === 0) observations[platform].success = true
+  // An explicit rejection wins, but only within the SAME service and credential.
+  if (code === -99) observations[platform] = false
+  else if (code === 0 && observations[platform] !== false) observations[platform] = true
 }
 
-function applyLoginObservations(accountId: number, observations: Record<LoginPlatform, LoginObservation>, checkedAt: number) {
-  for (const platform of ['user', 'app'] as const) {
-    const observation = observations[platform]
-    // An explicit expiry wins over another successful call in the same pass. This
-    // avoids reviving a token after a later endpoint has rejected it.
-    if (observation.expired) setLoginValidity(accountId, platform, false, checkedAt)
-    else if (observation.success) setLoginValidity(accountId, platform, true, checkedAt)
+function applyLoginObservations(account: AccountSecret, observations: LoginObservations, checkedAt: number) {
+  if (observations.app !== undefined) setLoginValidity(account.id, 'app', observations.app, checkedAt, account.app_token)
+  for (const useApp of [true, false]) {
+    const valid = observations[scoreChannel(useApp)]
+    if (valid !== undefined) setScoreLoginValidity(account, useApp, valid, checkedAt)
   }
+}
+
+// No SMS, login, task submission, payment or device command. Do not turn a
+// timeout, throttle or malformed response into a revoked login.
+export async function checkLoginAccess(row: AccountRow) {
+  const account = accountSecret(row), checkedAt = Date.now()
+  const observations: LoginObservations = {}
+  const sources = scoreSources(account, true)
+  const signal = AbortSignal.timeout(6000)
+  await Promise.allSettled([
+    account.appToken && upstream.wallet(account, signal).then(response => observe(observations, 'app', response)),
+    upstream.accountScore(account, signal, {
+      sources, onResponse: (useApp, response) => observe(observations, scoreChannel(useApp), response)
+    })
+  ])
+  if (upstream.demo && sources.length) observations[scoreChannel(sources[0])] = true
+  const current = getAccountById(row.id)
+  if (!current || current.app_token !== row.app_token || current.user_token !== row.user_token) return false
+  applyLoginObservations(account, observations, checkedAt)
+  return (!account.appToken || observations.app !== undefined) && sources.every(useApp => observations[scoreChannel(useApp)] !== undefined)
 }
 
 function boundedLimit(value: number | undefined, fallback: number) {
@@ -111,22 +142,6 @@ function estimateConfig() {
     priceYuan: positiveEnvironmentNumber('WATER_ESTIMATE_AMOUNT_YUAN', 0.16),
     volumeMl: positiveEnvironmentNumber('WATER_ESTIMATE_VOLUME_ML', 500)
   }
-}
-
-function accountScoreValue(response: unknown): number | null {
-  if (responseCode(response) !== 0 || !response || typeof response !== 'object') return null
-  const responseData = (response as Record<string, unknown>).data
-  if (!responseData || typeof responseData !== 'object' || Array.isArray(responseData)) return null
-  const data = responseData as Record<string, unknown>
-  const nested = data.accScoreRsp && typeof data.accScoreRsp === 'object' && !Array.isArray(data.accScoreRsp)
-    ? data.accScoreRsp as Record<string, unknown>
-    : null
-  for (const raw of [nested?.validScore, data.validScore, nested?.score, data.score, nested?.totalScore, data.totalScore]) {
-    if (raw === undefined || raw === null || raw === '') continue
-    const value = Number(raw)
-    if (Number.isFinite(value) && value >= 0) return Math.trunc(value)
-  }
-  return null
 }
 
 function shanghaiDay(value: number) {
@@ -173,6 +188,28 @@ function scoreExternalId(record: ScoreRecord, raw?: Record<string, unknown>) {
     expense: record.isExpense
   })
   return `score:hash:${createHash('sha256').update(canonical).digest('hex')}`
+}
+
+export function scoreEntries(response: unknown) {
+  const raw = scoreRawItems(response)
+  return parseScoreRecords(response).records.map((record, index) => ({
+    record, externalId: scoreExternalId(record, raw[index]), upstreamId: upstreamScoreId(raw[index])
+  }))
+}
+
+// Private to task reconciliation. Never return raw balance responses or proof
+// material from a user-facing account sync.
+type TaskEvidence = {
+  signal: AbortSignal
+  progress: Map<boolean, any>
+  entries: Map<string, ScoreRecord>
+}
+
+export async function readTaskEvidence(accountId: number, signal: AbortSignal) {
+  const proof: TaskEvidence = { signal, progress: new Map(), entries: new Map() }
+  // Never join a snapshot which may have started before the last submission.
+  const snapshot = await withSnapshotSlot(() => syncSnapshot(accountId, { wallet: false, bills: false }, proof), signal)
+  return { balance: snapshot.availableScore, progress: proof.progress, entries: proof.entries }
 }
 
 function waterTitle(detail: BillDetail) {
@@ -249,7 +286,8 @@ function persistWaterBill(accountId: number, billId: string, detail: BillDetail,
   })()
 }
 
-async function syncSnapshot(accountId: number, options: SyncAccountOptions): Promise<SyncAccountResult> {
+async function syncSnapshot(accountId: number, options: SyncAccountOptions, proof?: TaskEvidence): Promise<SyncAccountResult> {
+  proof?.signal.throwIfAborted()
   const row = getAccountById(accountId)
   if (!row) throw new Error('账号不存在')
   const now = options.now ?? Date.now()
@@ -267,10 +305,7 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
   if (upstream.demo) return result
 
   const account = accountSecret(row)
-  const observations: Record<LoginPlatform, LoginObservation> = {
-    user: { success: false, expired: false },
-    app: { success: false, expired: false }
-  }
+  const observations: LoginObservations = {}
   let financialSynced = false
   let scoreSynced = false
 
@@ -325,40 +360,40 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
     }
   }
 
-  const scoreRecords = new Map<string, { record: ScoreRecord; raw?: Record<string, unknown>; platform: LoginPlatform }>()
+  const scoreRecords = new Map<string, { record: ScoreRecord; upstreamId: string; platform: 'app' | 'user' }>()
   if (options.scores ?? true) {
     const historyPageSize = boundedLimit(options.scoreLimit, 50)
-    for (const [platform, token, useApp] of [
-      ['app', account.appToken, true],
-      ['user', account.userToken, false]
-    ] as const) {
-      if (!token) continue
+    const sources = scoreSources(account)
+    for (const useApp of sources) {
+      const platform = useApp ? 'app' : 'user'
       for (let page = 0; page < 5; page++) {
         try {
-          const response = await upstream.scoreHistory(account, useApp, page, historyPageSize)
-          observe(observations, platform, response)
+          const response = await upstream.scoreHistory(account, useApp, page, historyPageSize, proof?.signal)
+          if (proof && responseCode(response) === -98) throw new ScoreThrottleError('积分流水查询受限')
+          observe(observations, scoreChannel(useApp), response)
           if (responseCode(response) !== 0) {
             if (responseCode(response) !== -99) {
-              result.errors.push(`${platform === 'app' ? '用水端' : '积分端'}积分流水第 ${page + 1} 页同步失败（${responseCode(response) ?? '未知响应'}）`)
+              result.errors.push(`${useApp ? 'App' : '旧积分登录'}积分流水第 ${page + 1} 页同步失败（${responseCode(response) ?? '未知响应'}）`)
             }
             break
           }
           scoreSynced = true
-          const parsed = parseScoreRecords(response).records
-          const raw = scoreRawItems(response)
-          parsed.forEach((record, index) => {
-            const externalId = scoreExternalId(record, raw[index])
-            if (!scoreRecords.has(externalId)) scoreRecords.set(externalId, { record, raw: raw[index], platform })
-          })
-          if (raw.length < historyPageSize) break
+          const entries = scoreEntries(response)
+          for (const { externalId, record, upstreamId } of entries) {
+            if (!scoreRecords.has(externalId)) scoreRecords.set(externalId, { record, upstreamId, platform })
+          }
+          if (entries.length < historyPageSize) break
         } catch (error) {
-          result.errors.push(`${platform === 'app' ? '用水端' : '积分端'}积分流水第 ${page + 1} 页同步失败：${String((error as Error).message)}`)
+          if (proof && (error instanceof ScoreThrottleError || proof.signal.aborted)) throw error
+          result.errors.push(`${useApp ? 'App' : '旧积分登录'}积分流水第 ${page + 1} 页同步失败：${String((error as Error).message)}`)
           break
         }
       }
     }
 
+    proof?.signal.throwIfAborted()
     for (const [externalId, item] of scoreRecords) {
+      proof?.entries.set(externalId, item.record)
       const score = Math.trunc(item.record.score)
       if (!score) continue
       const occurredAt = item.record.time ?? now
@@ -373,7 +408,7 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
         occurredAt,
         JSON.stringify({
           source: 'upstream',
-          upstreamId: upstreamScoreId(item.raw),
+          upstreamId: item.upstreamId,
           adId: item.record.adId,
           type: item.record.type,
           expense: item.record.isExpense,
@@ -395,12 +430,19 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
       result.todayGained = Math.max(priorToday, importedToday)
     }
 
-    if (account.appToken || account.userToken) {
+    const remaining = sources.filter(useApp => observations[scoreChannel(useApp)] !== false)
+    if (remaining.length) {
       try {
-        const response = await upstream.accountScore(account)
-        if (account.appToken && !account.userToken) observe(observations, 'app', response)
-        if (account.userToken && !account.appToken) observe(observations, 'user', response)
-        const value = accountScoreValue(response)
+        const response = await upstream.accountScore(account, proof?.signal, {
+          sources: remaining, onResponse: (useApp, result: any) => {
+            observe(observations, scoreChannel(useApp), result)
+            if (proof && responseCode(result) === 0 && availableScore(result.data) !== null) {
+              proof.progress.set(useApp, result.data?.accScoreRsp ?? result.data)
+            }
+          }
+        })
+        if (proof && responseCode(response) === -98) throw new ScoreThrottleError('积分余额查询受限')
+        const value = responseCode(response) === 0 ? availableScore(response.data) : null
         if (value !== null) {
           result.availableScore = value
           scoreSynced = true
@@ -408,11 +450,13 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
           result.errors.push('可用积分同步失败或响应缺少积分数据')
         }
       } catch (error) {
+        if (proof && (error instanceof ScoreThrottleError || proof.signal.aborted)) throw error
         result.errors.push(`可用积分同步失败：${String((error as Error).message)}`)
       }
     }
   }
 
+  proof?.signal.throwIfAborted()
   db.transaction(() => {
     const current = getAccountById(accountId)
     const appGenerationCurrent = !!current && current.app_token === row.app_token
@@ -448,10 +492,7 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
     if ((financialSynced && appGenerationCurrent) || (scoreSynced && scoreGenerationCurrent) || result.walletBalance !== null || result.availableScore !== null || result.todayGained !== null) {
       db.prepare('UPDATE accounts SET updated_at=? WHERE id=?').run(now, accountId)
     }
-    applyLoginObservations(accountId, {
-      user: userGenerationCurrent ? observations.user : { success: false, expired: false },
-      app: appGenerationCurrent ? observations.app : { success: false, expired: false }
-    }, now)
+    applyLoginObservations(account, observations, now)
   })()
   return result
 }
@@ -463,12 +504,14 @@ async function syncSnapshot(accountId: number, options: SyncAccountOptions): Pro
 export function syncAccountSnapshot(accountId: number, options: SyncAccountOptions = {}) {
   const key = `${accountId}:${options.wallet ?? true}:${options.bills ?? true}:${options.scores ?? true}:${options.billLimit ?? ''}:${options.scoreLimit ?? ''}`
   const existing = snapshotInflight.get(key)
-  if (existing) return existing
+  const row = getAccountById(accountId)
+  if (!row) return Promise.reject(new Error('账号不存在'))
+  if (existing && existing.app === row.app_token && existing.user === row.user_token) return existing.pending
   let pending: Promise<SyncAccountResult>
   pending = withSnapshotSlot(() => syncSnapshot(accountId, options)).finally(() => {
-    if (snapshotInflight.get(key) === pending) snapshotInflight.delete(key)
+    if (snapshotInflight.get(key)?.pending === pending) snapshotInflight.delete(key)
   })
-  snapshotInflight.set(key, pending)
+  snapshotInflight.set(key, { app: row.app_token, user: row.user_token, pending })
   return pending
 }
 
@@ -518,14 +561,11 @@ export async function findSettlementForSession(accountId: number, sessionId: num
   if (!account.appToken) return null
 
   const checkedAt = Date.now()
-  const observations: Record<LoginPlatform, LoginObservation> = {
-    user: { success: false, expired: false },
-    app: { success: false, expired: false }
-  }
+  const observations: LoginObservations = {}
   const response = await upstream.bills(account, 0, 50, 3)
   observe(observations, 'app', response)
   if (responseCode(response) !== 0) {
-    applyLoginObservations(accountId, observations, checkedAt)
+    applyLoginObservations(account, observations, checkedAt)
     return null
   }
 
@@ -575,7 +615,7 @@ export async function findSettlementForSession(accountId: number, sessionId: num
     const occurredAt = detail.utime ?? record.time ?? detail.ctime ?? checkedAt
     const persisted = persistWaterBill(accountId, billId, detail, occurredAt, session.id)
     if (!persisted.result) continue
-    applyLoginObservations(accountId, observations, checkedAt)
+    applyLoginObservations(account, observations, checkedAt)
     db.prepare('UPDATE accounts SET last_financial_sync=?,updated_at=? WHERE id=?').run(checkedAt, checkedAt, accountId)
     const seconds = Math.max(1, Math.round((occurredAt - session.started_at) / 1000))
     return {
@@ -593,7 +633,7 @@ export async function findSettlementForSession(accountId: number, sessionId: num
     }
   }
 
-  applyLoginObservations(accountId, observations, checkedAt)
+  applyLoginObservations(account, observations, checkedAt)
   db.prepare('UPDATE accounts SET last_financial_sync=?,updated_at=? WHERE id=?').run(checkedAt, checkedAt, accountId)
   return null
 }

@@ -1,7 +1,7 @@
 type JsonRecord = Record<string, unknown>
 
 const QR_LINK_KINDS = new Set(['b', 's', 'billing', 'vip', 'wallet'])
-const SCORE_VALUE_KEYS = ['score', 'spend', 'changeScore', 'change_score', 'amount', 'value', 'num', 'points'] as const
+const SCORE_VALUE_KEYS = ['score', 'spend', 'changeScore', 'change_score', 'amount', 'value', 'num', 'points', 'addScore'] as const
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -140,7 +140,7 @@ export function normalizeEpochMillis(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) numeric = value
   if (typeof value === 'string' && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) numeric = Number(value)
   if (numeric !== null) {
-    if (!Number.isFinite(numeric) || numeric <= 0) return null
+    if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 8.64e15) return null
     return Math.trunc(numeric < 100_000_000_000 ? numeric * 1000 : numeric)
   }
 
@@ -365,7 +365,7 @@ export function parseScoreRecords(response: unknown): ParsedScoreRecords {
     return [{
       score: isExpense ? -Math.abs(rawScore) : rawScore,
       name: stringValue(nested?.adName) || stringValue(item.msg) || stringValue(item.typeName) || '积分变动',
-      time: normalizeEpochMillis(item.ctime),
+      time: normalizeEpochMillis(item.ctime ?? item.createdAt),
       adId: stringValue(nested?.adId) || stringValue(item.adId),
       type,
       isExpense

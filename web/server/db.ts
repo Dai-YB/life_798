@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { decrypt, encrypt, hashAccessCode } from './crypto.js'
 import { nextScoreReminderState } from './score-reminder.js'
+import { scoreChannel, scoreLoginState, type LoginChannel } from './login-state.js'
 
 export const INITIAL_ACCESS_CODE = 'life798'
 
@@ -120,6 +121,19 @@ CREATE TABLE IF NOT EXISTS task_runs (
   started_at INTEGER NOT NULL,
   finished_at INTEGER
 );
+-- Durable intent before dispatch; never store credentials or raw upstream data.
+CREATE TABLE IF NOT EXISTS task_score_checks (
+  run_id INTEGER PRIMARY KEY REFERENCES task_runs(id) ON DELETE CASCADE,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  opening_balance INTEGER NOT NULL,
+  baseline TEXT NOT NULL,
+  claims TEXT NOT NULL,
+  partial INTEGER NOT NULL DEFAULT 1,
+  confirmed_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unverified_score_day
+  ON task_score_checks(account_id,day) WHERE confirmed_at IS NULL;
 CREATE TABLE IF NOT EXISTS task_rate_cooldowns (
   account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
   retry_after INTEGER NOT NULL,
@@ -178,6 +192,10 @@ for (const [name, definition] of [
   ['must_change_access_code', 'INTEGER NOT NULL DEFAULT 0'],
   ['user_login_valid', 'INTEGER'],
   ['app_login_valid', 'INTEGER'],
+  ['app_score_valid', 'INTEGER'],
+  ['app_checked_at', 'INTEGER'],
+  ['app_score_checked_at', 'INTEGER'],
+  ['user_checked_at', 'INTEGER'],
   ['last_auth_check', 'INTEGER'],
   ['last_financial_sync', 'INTEGER']
 ] as const) {
@@ -280,7 +298,9 @@ export type AccountRow = {
   id: number; phone: string; name: string; access_code_hash: string; must_change_access_code: number; user_token: string; app_token: string; uid: string; eid: string;
   auth_until: number; enabled: number; auto_tasks: number; auto_deduct: number; available_score: number; wallet_balance: number;
   today_gained: number; last_score_sync: number | null; last_sign_date: string | null;
-  user_login_valid: number | null; app_login_valid: number | null; last_auth_check: number | null; last_financial_sync: number | null;
+  user_login_valid: number | null; app_login_valid: number | null; app_score_valid: number | null;
+  user_checked_at: number | null; app_checked_at: number | null; app_score_checked_at: number | null;
+  last_auth_check: number | null; last_financial_sync: number | null;
   created_at: number; updated_at: number;
 }
 
@@ -298,8 +318,10 @@ export function publicAccount(row: AccountRow) {
     mustChangeAccessCode: !!row.must_change_access_code,
     enabled: !!row.enabled, autoTasks: !!row.auto_tasks, autoDeduct: !!row.auto_deduct, availableScore: row.available_score,
     walletBalance: row.wallet_balance, todayGained: row.today_gained, lastScoreSync: row.last_score_sync,
+    // Old clients use these two booleans to count stored credentials. The
+    // state fields instead describe which services are actually available.
     userLogin: !!row.user_token, appLogin: !!row.app_token,
-    userLoginState: loginState(row.user_token, row.user_login_valid),
+    userLoginState: scoreLoginState(row),
     appLoginState: loginState(row.app_token, row.app_login_valid),
     lastAuthCheck: row.last_auth_check,
     lastFinancialSync: row.last_financial_sync
@@ -326,9 +348,10 @@ export function acknowledgeScoreExchangeReminder(accountId: number) {
   return db.prepare('UPDATE score_exchange_reminders SET pending=0,updated_at=? WHERE account_id=? AND eligible=1').run(Date.now(), accountId).changes > 0
 }
 
-export function upsertAccount(input: { phone: string; name?: string; accessCode?: string; mustChangeAccessCode?: boolean; userToken?: string; appToken?: string; uid?: string; eid?: string; authUntil: number; enabled?: boolean; autoTasks?: boolean }) {
+export function upsertAccount(input: { phone: string; name?: string; accessCode?: string; mustChangeAccessCode?: boolean; userToken?: string; appToken?: string; awaitServiceChecks?: boolean; uid?: string; eid?: string; authUntil: number; enabled?: boolean; autoTasks?: boolean }) {
   const now = Date.now()
   const prior = getAccountByPhone(input.phone)
+  const appValidity = input.appToken && !input.awaitServiceChecks ? 1 : null
   if (prior) {
     db.transaction(() => {
       db.prepare(`UPDATE accounts SET name=?, access_code_hash=?, must_change_access_code=?, user_token=?, app_token=?, uid=?, eid=?, auth_until=?, enabled=?, auto_tasks=?,auto_deduct=1, updated_at=? WHERE id=?`).run(
@@ -341,31 +364,48 @@ export function upsertAccount(input: { phone: string; name?: string; accessCode?
         input.enabled === undefined ? prior.enabled : Number(input.enabled),
         input.autoTasks === undefined ? prior.auto_tasks : Number(input.autoTasks), now, prior.id
       )
-      if (input.userToken !== undefined) db.prepare('UPDATE accounts SET user_login_valid=?,last_auth_check=? WHERE id=?').run(input.userToken ? 1 : null, now, prior.id)
-      if (input.appToken !== undefined) db.prepare('UPDATE accounts SET app_login_valid=?,last_auth_check=? WHERE id=?').run(input.appToken ? 1 : null, now, prior.id)
+      if (input.userToken !== undefined) db.prepare('UPDATE accounts SET user_login_valid=?,user_checked_at=?,last_auth_check=? WHERE id=?').run(input.userToken ? 1 : null, now, now, prior.id)
+      if (input.appToken !== undefined) db.prepare('UPDATE accounts SET app_login_valid=?,app_score_valid=NULL,app_checked_at=?,app_score_checked_at=NULL,last_auth_check=? WHERE id=?').run(appValidity, now, now, prior.id)
     })()
     return getAccountById(prior.id)!
   }
   const result = db.prepare(`INSERT INTO accounts(phone,name,access_code_hash,must_change_access_code,user_token,app_token,uid,eid,auth_until,enabled,auto_tasks,auto_deduct,user_login_valid,app_login_valid,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     input.phone, input.name || '', input.accessCode ? hashAccessCode(input.accessCode) : '', Number(input.mustChangeAccessCode ?? false), encrypt(input.userToken), encrypt(input.appToken), input.uid || '', input.eid || '', input.authUntil,
-    Number(input.enabled ?? true), Number(input.autoTasks ?? true), 1, input.userToken ? 1 : null, input.appToken ? 1 : null, now, now
+    Number(input.enabled ?? true), Number(input.autoTasks ?? true), 1, input.userToken ? 1 : null, appValidity, now, now
   )
   if (input.userToken || input.appToken) db.prepare('UPDATE accounts SET last_auth_check=? WHERE id=?').run(now, result.lastInsertRowid)
   return getAccountById(Number(result.lastInsertRowid))!
 }
 
-export function setLoginValidity(accountId: number, platform: 'user' | 'app', valid: boolean, checkedAt = Date.now(), expectedEncryptedToken?: string) {
-  const column = platform === 'app' ? 'app_login_valid' : 'user_login_valid'
-  const tokenColumn = platform === 'app' ? 'app_token' : 'user_token'
-  if (expectedEncryptedToken !== undefined) {
-    db.prepare(`UPDATE accounts SET ${column}=?,last_auth_check=?,updated_at=? WHERE id=? AND ${tokenColumn}=? AND (last_auth_check IS NULL OR last_auth_check<=?)`).run(Number(valid), checkedAt, checkedAt, accountId, expectedEncryptedToken, checkedAt)
-    return
+const loginColumns = {
+  app: ['app_login_valid', 'app_checked_at', 'app_token'],
+  appScore: ['app_score_valid', 'app_score_checked_at', 'app_token'],
+  user: ['user_login_valid', 'user_checked_at', 'user_token']
+} as const
+
+// last_auth_check is a summary only. A wallet response cannot supersede a
+// points check, and a response for a replaced credential cannot revive it.
+export function setLoginValidity(accountId: number, channel: LoginChannel, valid: boolean, checkedAt: number, expectedEncryptedToken: string) {
+  const [column, clock, token] = loginColumns[channel]
+  db.prepare(`UPDATE accounts SET ${column}=@valid,${clock}=@at,
+    last_auth_check=MAX(COALESCE(last_auth_check,0),@at),updated_at=MAX(updated_at,@at)
+    WHERE id=@id AND ${token}<>'' AND ${token}=@expected
+    AND (${clock} IS NULL OR ${clock}<=@at)`)
+    .run({ valid: Number(valid), at: checkedAt, id: accountId, expected: expectedEncryptedToken })
+}
+
+export function setScoreLoginValidity(account: AccountSecret, useApp: boolean, valid: boolean, checkedAt: number) {
+  setLoginValidity(account.id, scoreChannel(useApp), valid, checkedAt, useApp ? account.app_token : account.user_token)
+  // Older imports may have encrypted the same credential twice with different IVs.
+  if (useApp && account.appToken && account.appToken === account.userToken) {
+    setLoginValidity(account.id, 'user', valid, checkedAt, account.user_token)
   }
-  db.prepare(`UPDATE accounts SET ${column}=?,last_auth_check=?,updated_at=? WHERE id=? AND (last_auth_check IS NULL OR last_auth_check<=?)`).run(Number(valid), checkedAt, checkedAt, accountId, checkedAt)
 }
 
 // 进程内任务锁无法跨重启恢复。把遗留的 running 记录明确标记为中断，
 // 以免页面永久显示“运行中”；取水会话则由启动后的账单/状态恢复器接管。
+db.prepare(`UPDATE task_runs SET status='pending',gained=0,message='服务重启，已发送的积分请求待核验',finished_at=?
+  WHERE status='running' AND id IN (SELECT run_id FROM task_score_checks WHERE confirmed_at IS NULL)`).run(Date.now())
 db.prepare(`UPDATE task_runs SET status=CASE WHEN pause_requested=1 THEN 'paused' ELSE 'failed' END,
   message=CASE WHEN pause_requested=1 THEN '服务重启时完成暂停' ELSE '服务重启，任务已中断' END,
   finished_at=? WHERE status='running'`).run(Date.now())
@@ -383,8 +423,8 @@ db.exec(`CREATE UNIQUE INDEX idx_one_pending_score_exchange_per_account
 db.transaction(() => {
   const interrupted = db.prepare('SELECT phone,platform FROM token_refresh_locks').all() as Array<{ phone: string; platform: string }>
   for (const lock of interrupted) {
-    const column = lock.platform === 'app' ? 'app_login_valid' : 'user_login_valid'
-    db.prepare(`UPDATE accounts SET ${column}=0,last_auth_check=?,updated_at=? WHERE phone=?`).run(Date.now(), Date.now(), lock.phone)
+    const columns = lock.platform === 'main' ? 'user_login_valid=0' : 'app_login_valid=0,app_score_valid=0'
+    db.prepare(`UPDATE accounts SET ${columns},last_auth_check=?,updated_at=? WHERE phone=?`).run(Date.now(), Date.now(), lock.phone)
   }
   db.exec('DELETE FROM token_refresh_locks')
 })()

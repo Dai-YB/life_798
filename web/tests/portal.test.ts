@@ -173,8 +173,18 @@ describe('多账号会话与多接水口 HTTP 流程', () => {
     expect((await request('/water/stop', { deviceId: secondDevice, sessionId: session.id }, a)).status).toBe(202)
     database.db.prepare('UPDATE accounts SET auth_until=? WHERE id=?').run(Date.now() + 86400000, a)
   })
-  it('全部退出撤销本机所有账号', async () => {
-    expect((await request('/auth/logout', { scope: 'all' })).data.accounts).toEqual([])
+  it('退出前检查本机所有相关账号，二次确认仅撤销登录、不自动停水', async () => {
+    expect((await request('/auth/switch', { accountId: b }, a)).status).toBe(200)
+    const stopCount = state.stopped.length
+    const warning = await request('/auth/logout', { scope: 'all', accountId: b })
+    expect(warning).toMatchObject({ status: 409, data: { code: 'WATER_LOGOUT_CONFIRM', error: expect.stringContaining('138****0001') } })
+    expect(warning.data.error).not.toContain('13800000001')
+    expect((await request('/auth/logout', { scope: 'current', accountId: a })).status).toBe(409)
+    expect((await request('/dashboard', undefined, a)).status).toBe(200)
+    expect((await request('/dashboard', undefined, b)).status).toBe(200)
+    expect((await request('/auth/logout', { scope: 'all', confirmRunning: true })).data.accounts).toEqual([])
+    expect(state.stopped).toHaveLength(stopCount)
+    expect(state.busy.has(firstDevice)).toBe(true)
     expect((await request('/dashboard', undefined, a)).status).toBe(401)
     expect((await request('/dashboard', undefined, b)).status).toBe(401)
   })

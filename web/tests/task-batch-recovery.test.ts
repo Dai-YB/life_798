@@ -59,6 +59,8 @@ describe('积分任务批次与登录失效', () => {
   afterAll(async () => {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
+    const { db } = await import('../server/db.js')
+    if (db.open) db.close()
     rmSync(temporaryDirectory, { recursive: true, force: true })
   })
 
@@ -71,8 +73,9 @@ describe('积分任务批次与登录失效', () => {
     const run = await tasks.runTasks(account.id) as { status: string; log: string }
 
     expect(requests.filter(item => item.path.startsWith('/acc/score/score-send'))).toHaveLength(1)
-    expect(JSON.parse(run.log).some((line: string) => line.includes('用水端登录已失效，跳过该端剩余任务'))).toBe(true)
-    expect(database.getAccountById(account.id)?.app_login_valid).toBe(0)
+    expect(JSON.parse(run.log).some((line: string) => line.includes('App 积分登录已失效，跳过该端剩余任务'))).toBe(true)
+    expect(database.getAccountById(account.id)).toMatchObject({app_score_valid:0,app_login_valid:1})
+    expect(await tasks.runAllTasks('schedule')).toMatchObject({eligible:0})
     expect(tasks.activeTaskIds().has(account.id)).toBe(false)
   }, 20_000)
 
@@ -97,6 +100,5 @@ describe('积分任务批次与登录失效', () => {
     const runs = (accountId: number) => database.db.prepare('SELECT source,status FROM task_runs WHERE account_id=? ORDER BY id').all(accountId)
     expect(runs(single.id)).toEqual([{ source: 'manual', status: 'success' }])
     expect(runs(other.id)).toEqual([{ source: 'schedule', status: 'success' }])
-    database.db.close()
   }, 20_000)
 })

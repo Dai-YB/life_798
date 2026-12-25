@@ -1,6 +1,8 @@
 import { createHash, randomInt } from 'node:crypto'
 import { blake3 } from '@noble/hashes/blake3'
 import type { AccountSecret } from './db.js'
+import { scoreSources } from './login-state.js'
+import { normalizeEpochMillis, parseScoreRecords } from './upstream-data.js'
 
 const gateway = (process.env.API_GATEWAY || '').replace(/\/$/, '')
 const demo = process.env.DEMO_MODE !== 'false' || !gateway || gateway.includes('example.com')
@@ -11,8 +13,7 @@ export type UpstreamProtocol = 'latest' | 'legacy-dual'
 // runtime environment can select it.
 function deploymentProtocol(): UpstreamProtocol { return 'latest' }
 const protocol = deploymentProtocol()
-// huilife-ios 31a134e (1.3.0.3): both account roles use the same login protocol.
-// The role controls local credential storage, not the upstream login channel.
+// There is only one upstream SMS login channel in the deployed protocol.
 export const loginVersion = '3.1.11'
 const loginProfile = { applicationType: '1,1', version: loginVersion } as const
 const currentVersion = protocol === 'latest' ? loginVersion : process.env.UPSTREAM_VERSION?.trim() || '3.1.9'
@@ -203,7 +204,7 @@ async function request(path: string, options: RequestOptions = {}) {
   let json: any
   try { json = JSON.parse(text) } catch { throw new Error(`上游返回异常（HTTP ${response.status}）`) }
   if (options.loginStep) checkLoginRejection(options.loginStep, response.status, json)
-  if (options.loginStep || path.startsWith('/dev/')) {
+  if (options.loginStep || path.startsWith('/dev/') || json?.code === '-99') {
     if (typeof json?.code === 'string' && /^-?\d+$/.test(json.code)) json.code = Number(json.code)
   }
   const rawServerTime = Number(json?.time)
@@ -247,8 +248,8 @@ export const upstream = {
       body: { un: phone, authCode: graphCode, s: key }
     })
   },
-  async login(phone: string, smsCode: string, useApp: boolean) {
-    if (demo) return { code: 0, data: { al: { token: `demo-${useApp ? 'app' : 'user'}-${phone}`, uid: `uid-${phone.slice(-6)}` }, name: '演示用户' } }
+  async login(phone: string, smsCode: string) {
+    if (demo) return { code: 0, data: { al: { token: `demo-app-${phone}`, uid: `uid-${phone.slice(-6)}` }, name: '演示用户' } }
     const signature = buildLatestLoginSignature(phone, smsCode, Date.now() + serverTimeOffsetMillis)
     return request(`/acc/login?sign=${encodeURIComponent(signature)}`, {
       ...loginProfile, loginStep: '验证短信', method: 'POST', body: buildLoginBody(phone, smsCode)
@@ -261,12 +262,18 @@ export const upstream = {
     }
     return request('/acc/view-info', { token, signal })
   },
-  async taskData(account: AccountSecret, useApp: boolean, signal?: AbortSignal) {
+  async missionList(account: AccountSecret, useApp: boolean, signal?: AbortSignal) {
     if (demo) return { code: 0, data: { __historyComplete: true, missions: [{ refId: 'DEMO_BROWSE', name: '浏览饮水知识', score: 20, limit: 1 }], dailyRSP: { adId: 'DAILY_CHECK_IN', score: 5 }, accScoreRsp: { totalScore: account.available_score, validScore: account.available_score, limits: [], daily: { week: 0 } } } }
+    const token = useApp ? account.appToken : account.userToken
+    const legacyMini = protocol === 'legacy-dual' && !useApp
+    return request('/acc/score/mission-lst', { token, applicationType: legacyMini ? '1,5' : '1,1', version: legacyMini ? '2.0.178' : currentVersion, signal })
+  },
+  async taskData(account: AccountSecret, useApp: boolean, signal?: AbortSignal) {
+    const missions = await this.missionList(account, useApp, signal)
+    if (demo) return missions
     const token = useApp ? account.appToken : account.userToken
     const applicationType: ApplicationType = protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1'
     const version = protocol === 'legacy-dual' && !useApp ? '2.0.178' : currentVersion
-    const missions = await request('/acc/score/mission-lst', { token, applicationType, version, signal })
     if (missions?.code === 0) {
       const data = missions.data
       if (!Array.isArray(data?.missions)) return { code: -1, msg: '任务列表格式异常，未执行' }
@@ -299,13 +306,14 @@ export const upstream = {
           if (Number.isSafeInteger(total)) expectedRecords = Math.max(expectedRecords, total)
           records.push(...items)
           if (items.length < 50) {
-            data.__historyComplete = records.length >= expectedRecords && records.every(item => historyTimestamp(item) !== null)
+            data.__historyComplete = records.length >= expectedRecords && records.every(item => normalizeEpochMillis(item?.ctime ?? item?.createdAt) !== null)
             break
           }
         }
       } catch (error) {
         if (signal?.aborted || error instanceof ScoreThrottleError) throw error
       }
+      data.__scoreHistory = records
       data.__todayDone = todayCompletedCounts({ data: records })
     }
     return missions
@@ -324,17 +332,21 @@ export const upstream = {
     const built = buildScoreSendRequest({ protocol, useApp, adId, score, signIn, token, uid, salt, nowMillis: Date.now() + serverTimeOffsetMillis })
     return request(built.path, { method: 'POST', body: built.body, token, applicationType: built.applicationType, version: built.version, signal })
   },
-  async accountScore(account: AccountSecret, signal?: AbortSignal) {
+  async accountScore(account: AccountSecret, signal?: AbortSignal, options: {
+    sources?: boolean[]; onResponse?: (useApp: boolean, response: unknown) => void
+  } = {}) {
     if (demo) return { code: 0, data: { validScore: account.available_score, totalScore: account.available_score } }
     let failure: any = { code: -1, msg: '没有可用的积分登录信息' }
     let best: any = null
-    for (const [token, useApp] of [[account.appToken, true], [account.userToken, false]] as const) {
+    for (const useApp of options.sources ?? scoreSources(account)) {
+      const token = useApp ? account.appToken : account.userToken
       if (!token) continue
       try {
         const applicationType: ApplicationType = protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1'
         const version = protocol === 'legacy-dual' && !useApp ? '2.0.178' : currentVersion
-        const options = { token, applicationType, version, signal }
-        const response = await request('/acc/score/acc-score', options)
+        const response = await request('/acc/score/acc-score', { token, applicationType, version, signal })
+        options.onResponse?.(useApp, response)
+        if (response?.code === -98) return response
         if (response?.code !== 0) { failure = response; continue }
         const value = availableScore(response.data)
         if (value === null) { failure = { code: -1, msg: '上游未返回有效的可用积分' }; continue }
@@ -349,7 +361,8 @@ export const upstream = {
   },
   async master(account: AccountSecret) {
     if (demo) return { code: 0, data: { devices: [] } }
-    return request('/ui/app/master', { token: account.appToken || account.userToken, applicationType: '1,1' })
+    if (!account.appToken) throw new Error('请先完成用水登录验证')
+    return request('/ui/app/master', { token: account.appToken, applicationType: '1,1' })
   },
   async setUseScore(account: AccountSecret, enabled: boolean) {
     if (demo) return { code: 0, data: { useScore: Number(enabled) } }
@@ -378,9 +391,9 @@ export const upstream = {
     const sign = buildLatestDeviceSignature(query, token, uid, '/api/v1/dev/end', Date.now() + serverTimeOffsetMillis)
     return request(`${buildWaterStopPath(deviceId)}&sign=${encodeURIComponent(sign)}`, { token, applicationType: '1,1', version: currentVersion })
   },
-  async wallet(account: AccountSecret) {
+  async wallet(account: AccountSecret, signal?: AbortSignal) {
     if (demo) return { code: 0, data: { aw: { id: 'demo-wallet', total: account.wallet_balance, ep: { id: 'demo-endpoint', name: '演示钱包' } } } }
-    return request('/acc/wallet/owner?all=true', { token: account.appToken, applicationType: '1,1' })
+    return request('/acc/wallet/owner?all=true', { token: account.appToken, applicationType: '1,1', signal })
   },
   async exchangeScore(account: AccountSecret, endpointId: string, score: number) {
     if (demo) return { code: 0, data: { sn: `demo-exchange-${account.id}-${Date.now()}-${score}` } }
@@ -400,11 +413,11 @@ export const upstream = {
     if (demo) return { code: 0, data: { bill: { id, status: 3, type: 91, cata: 6, payment: .18 } } }
     return request(`/bill/view-full?id=${encodeURIComponent(id)}`, { token: account.appToken, applicationType: '1,1' })
   },
-  async scoreHistory(account: AccountSecret, useApp: boolean, page = 0, size = 50) {
+  async scoreHistory(account: AccountSecret, useApp: boolean, page = 0, size = 50, signal?: AbortSignal) {
     if (demo) return { code: 0, data: [] }
     const token = useApp ? account.appToken : account.userToken
     const query = new URLSearchParams({ page: String(page), size: String(size), hasCount: '1' })
-    return request(`/acc/score/score-lst?${query}`, { token, applicationType: protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1', version: protocol === 'legacy-dual' && !useApp ? '2.0.178' : currentVersion })
+    return request(`/acc/score/score-lst?${query}`, { token, applicationType: protocol === 'legacy-dual' && !useApp ? '1,5' : '1,1', version: protocol === 'legacy-dual' && !useApp ? '2.0.178' : currentVersion, signal })
   },
   async deviceStatus(account: AccountSecret, deviceId: string) {
     if (demo) return { code: 0, data: { device: { status: 1, gene: { status: 99 } } } }
@@ -464,30 +477,13 @@ export function parseDeviceStatus(response: any) {
   }
 }
 
-function historyTimestamp(item: any) {
-  const value = item?.ctime ?? item?.createdAt ?? 0
-  const raw = typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value.trim()) ? Date.parse(value) : Number(value)
-  const timestamp = raw < 100_000_000_000 ? raw * 1000 : raw
-  return timestamp > 0 && timestamp <= 8.64e15 ? timestamp : null
-}
-
 export function todayCompletedCounts(response: any, now = Date.now()) {
-  const data = response?.data
-  const items = Array.isArray(data) ? data : Array.isArray(data?.list) ? data.list : Array.isArray(data?.records) ? data.records : []
   const shanghai = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' })
   const targetDay = shanghai.format(new Date(now))
-  const result: Record<string, number> = {}
-  for (const item of items) {
-    const timestamp = historyTimestamp(item)
-    if (timestamp === null || shanghai.format(new Date(timestamp)) !== targetDay) continue
-    const nested = item?.data
-    const scoreKeys = ['score', 'spend', 'changeScore', 'change_score', 'amount', 'value', 'num', 'points', 'addScore']
-    const rawScore = scoreKeys.map(key => item?.[key] ?? nested?.[key]).find(value => value !== undefined && value !== null && value !== '')
-    const numericScore = Number(rawScore ?? 0)
-    const type = Number(item?.type ?? nested?.type ?? 0)
-    if (!Number.isFinite(numericScore) || numericScore <= 0 || type === 107 || item?.spend !== undefined || nested?.spend !== undefined) continue
-    const refId = String(item?.data?.adId ?? item?.adId ?? '').trim()
-    if (refId) result[refId] = (result[refId] || 0) + 1
+  const result: Record<string, number> = Object.create(null)
+  for (const { time, score, isExpense, adId } of parseScoreRecords(response).records) {
+    if (!time || shanghai.format(time) !== targetDay || isExpense || score <= 0) continue
+    if (adId) result[adId] = (result[adId] || 0) + 1
   }
   return result
 }

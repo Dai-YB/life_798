@@ -217,6 +217,17 @@ describe('积分与钱包支付独立于支付宝免密', () => {
     expect(exchanges()).toHaveLength(0)
   })
 
+  it('积分兑换拒绝只标记积分，阻止使用缓存积分重试，但用水仍可继续', async () => {
+    exchangeResult = { code: -99, msg: '登录过期' }
+    expect((await exchange('campus-wallet')).status).toBe(409)
+    expect(database.getAccountById(accountId)).toMatchObject({ app_login_valid: 1, app_score_valid: 0 })
+    const retry = await request('/account/score-exchange', { score: 1000, confirmNew: true, requestId: 'different-exchange-intent', merchantId: 'campus-wallet' })
+    expect(retry.data.error).toContain('未提交兑换')
+    expect(exchanges()).toHaveLength(1)
+    expect((await start()).status).toBe(200)
+    expect(database.getAccountById(accountId)?.app_score_valid).toBe(0)
+  })
+
   it('备用商家兑换仍保留上游拒绝原因，并保持余额和积分不变', async () => {
     walletResult = { code: 0 }
     exchangeResult = { code: -88, msg: '此账号不允许兑换' }

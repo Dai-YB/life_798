@@ -2,7 +2,7 @@ import { SSV_VIDEO_MISSION_ID } from './upstream.js'
 
 export type PlatformData = {
   useApp: boolean
-  label: '积分端' | '用水端'
+  label: 'App 积分' | '旧积分'
   data: any
 }
 
@@ -44,11 +44,13 @@ function missionList(data: any, platform: PlatformData['label'], useApp: boolean
   })
 }
 
-export function planMissions(platforms: PlatformData[]) {
+export function planMissions(platforms: PlatformData[], verifiedRounds = new Map<string, number>(), dailyAdId = '') {
   const merged = new Map<string, Candidate>()
   const deferred = new Map<string, string>()
   for (const platform of platforms) {
     for (const mission of missionList(platform.data, platform.label, platform.useApp)) {
+      if (mission.refId === dailyAdId) continue
+      mission.completed = Math.max(mission.completed, verifiedRounds.get(mission.refId) ?? 0)
       const existing = merged.get(mission.refId)
       if (!existing) {
         merged.set(mission.refId, mission)

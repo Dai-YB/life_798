@@ -34,7 +34,7 @@ describe('3.1.11 upstream request contracts', () => {
 
     await upstream.captcha('captcha-key')
     await upstream.sendSms('13800000000', 'graph-code', 'captcha-key')
-    await upstream.login('13800000000', '123456', true)
+    await upstream.login('13800000000', '123456')
     await upstream.sendScore(account, 'TASK_A', 5, true)
     await upstream.startWater(account, '460088696945')
     await upstream.startWater(account, '460088696945', 21)
