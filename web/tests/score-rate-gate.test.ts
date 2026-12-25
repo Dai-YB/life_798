@@ -21,6 +21,25 @@ describe('积分写请求全局排队', () => {
     expect(waits).toEqual([90_000, 90_000])
   })
 
+  it('管理员调整间隔后，后续全局提交按新间隔排队', async () => {
+    let now = 0
+    const waits: number[] = []
+    const sends: number[] = []
+    const gate = new ScoreSubmissionGate({
+      minIntervalMs: 60_000,
+      rateLimitBackoffMs: [],
+      now: () => now,
+      sleep: async ms => { waits.push(ms); now += ms }
+    })
+
+    await gate.run(async () => { sends.push(now); return { code: 0 } }, () => {})
+    gate.setMinIntervalMs(150_000)
+    await gate.run(async () => { sends.push(now); return { code: 0 } }, () => {})
+
+    expect(sends).toEqual([0, 150_000])
+    expect(waits).toEqual([150_000])
+  })
+
   it('命中频控后依次执行两轮长退避', async () => {
     let now = 0
     let attempts = 0
@@ -71,6 +90,11 @@ describe('积分写请求全局排队', () => {
 
     await expect(gate.run(async () => { throw new Error('network') }, () => {})).rejects.toThrow('network')
     await expect(gate.run(async () => ({ code: 0 }), () => {})).resolves.toEqual({ code: 0 })
+    expect(now).toBe(90_000)
+    gate.deferFor(600_000)
+    gate.setMinIntervalMs(5_000)
+    await gate.run(async () => ({ code: 0 }), () => {})
+    expect(now).toBe(690_000)
   })
 
   it('安全暂停会中断发送前等待且不会提交请求', async () => {
@@ -104,6 +128,7 @@ describe('积分写请求全局排队', () => {
     })
 
     const response = await gate.run(async () => { attempts++; return { code: -98 } }, () => {}, 0, controller.signal)
+    gate.setMinIntervalMs(1_000)
     const next = await gate.run(async () => { attempts++; return { code: 0 } }, () => {})
 
     expect(response.code).toBe(-98)

@@ -12,14 +12,14 @@ type LoginState = 'missing'|'unknown'|'valid'|'expired'
 type Account = { id:number; phone:string; name:string; hasAccessCode:boolean; mustChangeAccessCode?:boolean; pendingWater?:boolean; pendingExchange?:boolean; authUntil:number; activeWaterCount?:number; enabled:boolean; autoTasks:boolean; autoDeduct:boolean; availableScore:number; walletBalance:number; todayGained:number; lastScoreSync:number|null; userLogin:boolean; appLogin:boolean; userLoginState:LoginState; appLoginState:LoginState }
 type Device = { id:number; deviceId:string; officialName:string; alias:string; isDefault:number }
 type TaskRun = { id:number; status:string; progress:number; gained:number; message:string; log:string[]; started_at:number; finished_at?:number }
-type WaterResult = { amount?:number; score?:number; waterMl?:number; billId?:string; estimatedWater?:boolean; message?:string; settlementTimedOut?:boolean }
+type WaterResult = { amount?:number; paidAmount?:number; paymentType?:number; score?:number; waterMl?:number; billId?:string; estimatedWater?:boolean; message?:string; settlementTimedOut?:boolean }
 type WaterSession = { id:number; device_id:string; status:string; started_at:number; finished_at?:number|null; result:WaterResult&{uncertainStart?:boolean}; canStop?:boolean; canRestart?:boolean }
 type ScoreExchangeReminder = { pending:boolean; cycle:number; availableScore:number; minimumScore:number }
 type Dashboard = { account:Account; devices:Device[]; usage:{today:{amount:number;water:number};month:{amount:number;water:number};year:{amount:number;water:number}}; runningSessions:WaterSession[]; recentWater:WaterSession[]; running?:WaterSession; latestWater?:WaterSession|null; scoreExchangeReminder?:ScoreExchangeReminder|null; demo:boolean }
-type LedgerItem = { id:number; kind:'water'|'score'; title:string; amount_yuan:number; score_change:number; water_ml:number|null; occurred_at:number; details:Record<string,unknown> }
+type LedgerItem = { id:number; kind:'water'|'score'; title:string; amount_yuan:number; score_change:number; water_ml:number|null; occurred_at:number; details:{bill?:{type:number;payment:number;scoreDiscount:number}} }
 type AdminTaskRun = TaskRun&{ account_id:number; accountName?:string; accountPhone?:string; pause_requested?:number }
 type SmsTarget = { phone?:string; platform?:'main'|'app' }
-type TaskSettings = { cron:string; enabled:boolean }
+type TaskSettings = { cron:string; enabled:boolean; intervalSeconds:number }
 
 async function api<T=any>(path:string, options:RequestInit={}) {
   const response = await fetch('/api'+path, { ...options, headers:{ 'Content-Type':'application/json', ...(options.headers||{}) } })
@@ -36,6 +36,13 @@ function useAccountApi(){
   return useCallback(<T=any,>(path:string,options:RequestInit={})=>api<T>(path,{...options,headers:{...options.headers,...(accountId?{'X-Account-Id':String(accountId)}:{})}}),[accountId])
 }
 const money=(value:number)=>`¥${Number(value||0).toFixed(2)}`
+const alipayKey=(id:number)=>`life798:alipay-fallback:${id}`
+const paymentName=(type?:number)=>type===21?'支付宝免密':type===91?'钱包':''
+function billSummary(bill:LedgerItem['details']['bill']){
+  if(!bill||!paymentName(bill.type))return ''
+  const points=Math.round(bill.scoreDiscount*1000)
+  return ` · ${paymentName(bill.type)}实付 ${money(bill.payment)}${points>0?` · 抵扣 ${points} 积分`:''}`
+}
 const date=(value:number)=>new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(value)
 const day=(value:number)=>new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'}).format(value)
 const mask=(phone:string)=>phone.replace(/(\d{3})\d{4}(\d{4})/,'$1****$2')
@@ -76,20 +83,33 @@ function Login({onLogin,onCancel}:{onLogin:(account:Account)=>void;onCancel?:()=
   </main>
 }
 
+const isAdminPath=()=>location.pathname.replace(/\/+$/,'')==='/life798'
 function App(){
-  const isAdminPath=()=>location.pathname.replace(/\/+$/,'')==='/life798'
-  const [account,setAccount]=useState<Account|null>(null),[accounts,setAccounts]=useState<Account[]>([]),[role,setRole]=useState<'user'|'admin'|null>(null),[checking,setChecking]=useState(true),[adminMode,setAdminMode]=useState(isAdminPath)
-  const [choosing,setChoosing]=useState(false),[adding,setAdding]=useState(false),[switching,setSwitching]=useState(false),[error,setError]=useState('')
-  const apply=useCallback((next:{account?:Account|null;accounts?:Account[];role?:'user'|'admin'})=>{setAccount(next.account||null);setAccounts(next.accounts||[]);setRole(next.role||(next.account?'user':null));if(next.account)sessionStorage.setItem('life798:active-account',String(next.account.id));else sessionStorage.removeItem('life798:active-account')},[])
-  const refreshAuth=useCallback(async()=>{try{apply(await api('/auth/me'))}catch{apply({})}},[apply])
-  useEffect(()=>{void(async()=>{try{const stored=!isAdminPath()?sessionStorage.getItem('life798:active-account'):null;try{apply(await api('/auth/me',{headers:stored?{'X-Account-Id':stored}:{}}))}catch{await refreshAuth()}}finally{setChecking(false)}})()},[apply,refreshAuth])
+  const [adminMode,setAdminMode]=useState(isAdminPath)
   useEffect(()=>{const fn=()=>setAdminMode(isAdminPath());addEventListener('popstate',fn);return()=>removeEventListener('popstate',fn)},[])
-  const loggedIn=async(next:Account)=>{setAdding(false);setChoosing(false);apply({account:next,accounts});await refreshAuth()}
+  if(adminMode)return <Admin onBack={()=>{history.pushState({},'', '/');setAdminMode(false)}}/>
+  return <UserApp/>
+}
+
+function UserApp(){
+  const [account,setAccount]=useState<Account|null>(null),[accounts,setAccounts]=useState<Account[]>([]),[checking,setChecking]=useState(true)
+  const [choosing,setChoosing]=useState(false),[adding,setAdding]=useState(false),[switching,setSwitching]=useState(false),[error,setError]=useState('')
+  const apply=useCallback((next:{account?:Account|null;accounts?:Account[]})=>{setAccount(next.account||null);setAccounts(next.accounts||[]);if(next.account)sessionStorage.setItem('life798:active-account',String(next.account.id));else sessionStorage.removeItem('life798:active-account')},[])
+  const refreshAuth=useCallback(async()=>{try{apply(await api('/auth/me'))}catch{apply({})}},[apply])
+  useEffect(()=>{
+    const stored=sessionStorage.getItem('life798:active-account')
+    const restore=stored?api('/auth/me',{headers:{'X-Account-Id':stored}}).then(apply).catch(refreshAuth):refreshAuth()
+    void restore.finally(()=>setChecking(false))
+  },[apply,refreshAuth])
+  const loggedIn=async(next:Account)=>{sessionStorage.removeItem(alipayKey(next.id));setAdding(false);setChoosing(false);apply({account:next,accounts});await refreshAuth()}
   const choose=async(next:Account)=>{if(switching)return;setSwitching(true);setError('');try{apply(await api('/auth/switch',{method:'POST',headers:account?{'X-Account-Id':String(account.id)}:{},body:JSON.stringify({accountId:next.id})}));setChoosing(false)}catch(e){setError((e as Error).message)}finally{setSwitching(false)}}
-  const logout=async(scope:'current'|'all')=>{const result=await api<any>('/auth/logout',{method:'POST',body:JSON.stringify({scope,accountId:account?.id})});apply(result);setChoosing(false)}
+  const logout=async(scope:'current'|'all')=>{
+    const result=await api<any>('/auth/logout',{method:'POST',body:JSON.stringify({scope,accountId:account?.id})})
+    for(const item of accounts)if(scope==='all'||item.id===account?.id)sessionStorage.removeItem(alipayKey(item.id))
+    apply(result);setChoosing(false)
+  }
   const openAccounts=()=>{setChoosing(true);setError('');void api<any>('/auth/accounts',{headers:account?{'X-Account-Id':String(account.id)}:{}}).then(result=>setAccounts(result.accounts)).catch(e=>setError(e.message))}
   if(checking)return <div className="splash"><div className="brand-mark"><Droplets/></div><LoaderCircle className="spin"/></div>
-  if(adminMode)return <Admin authenticated={role==='admin'} onAuthenticated={()=>setRole('admin')} onBack={()=>{setRole(null);history.pushState({},'', '/');setAdminMode(false);void refreshAuth()}}/>
   if(!account||adding)return <Login onLogin={loggedIn} onCancel={account?()=>setAdding(false):undefined}/>
   return <AccountContext.Provider value={account.id}>
     <Portal key={account.id} initialAccount={account} onSessionExpired={refreshAuth} onAccounts={openAccounts} onLogout={logout}/>
@@ -105,7 +125,16 @@ function Portal({initialAccount,onSessionExpired,onAccounts,onLogout}:{initialAc
   const [tab,setTab]=useState<'water'|'ledger'>('water'),[data,setData]=useState<Dashboard|null>(null),[toast,setToast]=useState(''),[busy,setBusy]=useState(false),[changingAccessCode,setChangingAccessCode]=useState(false),[scoreReminder,setScoreReminder]=useState<ScoreExchangeReminder|null>(null),[exchangePrompt,setExchangePrompt]=useState(0)
   const observedWaterIds=useRef(new Set<number>()),notifiedWaterIds=useRef(new Set<number>()),notifiedScoreCycles=useRef(new Set<number>())
   const load=useCallback(async(silent=false)=>{if(!alive.current)return;const generation=++loadGeneration.current;if(!silent)setBusy(true);try{const next=await api<Dashboard>('/dashboard');if(!alive.current||generation!==loadGeneration.current)return;setData(next);const reminder=next.scoreExchangeReminder;if(reminder?.pending&&!notifiedScoreCycles.current.has(reminder.cycle)){notifiedScoreCycles.current.add(reminder.cycle);setScoreReminder(reminder);void api('/account/score-exchange-reminder/ack',{method:'POST',keepalive:true}).catch(()=>{})}}catch(e){if(!alive.current||generation!==loadGeneration.current)return;if((e as Error&{status?:number}).status===401)onSessionExpired();else setToast((e as Error).message)}finally{if(alive.current&&generation===loadGeneration.current)setBusy(false)}},[api,onSessionExpired])
-  const notifyWaterSettlement=useCallback((sessionId:number,result:WaterResult)=>{if(!alive.current||!sessionId||notifiedWaterIds.current.has(sessionId))return;const amount=Number(result.amount),waterMl=Number(result.waterMl),score=Number(result.score||0);if(!Number.isFinite(amount)||!Number.isFinite(waterMl))return;notifiedWaterIds.current.add(sessionId);const detail=`本次消费 ${money(amount)}，估算水量 ${waterMl}ml${score>0?`，积分抵扣 ${score}`:''}`;setToast(`接水完成：${money(amount)} · 约 ${waterMl}ml${score>0?` · 抵扣 ${score} 积分`:''}`);if('Notification'in window&&Notification.permission==='granted')new Notification('接水已结束',{body:detail})},[])
+  const notifyWaterSettlement=useCallback((sessionId:number,result:WaterResult)=>{
+    if(!alive.current||!sessionId||notifiedWaterIds.current.has(sessionId))return
+    const amount=Number(result.amount),waterMl=Number(result.waterMl),score=Number(result.score||0)
+    if(!Number.isFinite(amount)||!Number.isFinite(waterMl))return
+    notifiedWaterIds.current.add(sessionId)
+    const paid=result.paidAmount===undefined?'':` · ${paymentName(result.paymentType)}实付 ${money(result.paidAmount)}`
+    const detail=`总计 ${money(amount)} · 约 ${waterMl}ml${score>0?` · 抵扣 ${score} 积分`:''}${paid}`
+    setToast(`接水完成：${detail}`)
+    if('Notification'in window&&Notification.permission==='granted')new Notification('接水已结束',{body:detail})
+  },[])
   const waterBusy=!!data?.runningSessions.length||!!data?.recentWater.some(item=>item.status==='settlement_pending')
   useEffect(()=>{if(changingAccessCode)return;void load();const id=setInterval(()=>void load(true),waterBusy?1500:15000);return()=>clearInterval(id)},[load,waterBusy,changingAccessCode])
   useEffect(()=>{
@@ -144,12 +173,32 @@ function LoginStatusPill({state,label,compact=false}:{state:LoginState;label:str
 
 function Water({data,onAccounts,reload,notify,notifySettlement}:{data:Dashboard;onAccounts:()=>void;reload:(silent?:boolean)=>Promise<void>;notify:(v:string)=>void;notifySettlement:(sessionId:number,result:WaterResult)=>void}){
   const api=useAccountApi()
+  const fallbackKey=alipayKey(data.account.id)
+  const [allowAlipayFallback,setAllowAlipayFallback]=useState(()=>sessionStorage.getItem(fallbackKey)==='yes')
   const [adding,setAdding]=useState(false),[actions,setActions]=useState<Record<string,boolean>>({}),[localSessions,setLocalSessions]=useState<Record<string,WaterSession|null>>({})
   const inFlight=useRef(new Set<string>())
   useEffect(()=>setLocalSessions({}),[data.runningSessions])
   const sessions=new Map(data.runningSessions.map(session=>[session.device_id,session]))
   for(const [id,session] of Object.entries(localSessions)){if(session)sessions.set(id,session);else sessions.delete(id)}
-  const control=async(deviceId:string,stop=false)=>{if(inFlight.current.has(deviceId))return;inFlight.current.add(deviceId);setActions(old=>({...old,[deviceId]:true}));try{const response=await api<any>(`/water/${stop?'stop':'start'}`,{method:'POST',body:JSON.stringify({deviceId,...(stop?{sessionId:sessions.get(deviceId)?.id}:{})})});if(stop){if(response.result)notifySettlement(response.sessionId,response.result);else notify(response.message||'设备已停止');setLocalSessions(old=>({...old,[deviceId]:null}))}else{setLocalSessions(old=>({...old,[deviceId]:{id:response.sessionId,device_id:deviceId,status:response.pending?'reconciling':'running',started_at:Date.now(),result:{uncertainStart:response.pending},canStop:true}}));notify(response.message||'设备已启动');if('Notification'in window&&Notification.permission==='default')void Notification.requestPermission()}await reload(true)}catch(e){notify((e as Error).message)}finally{inFlight.current.delete(deviceId);setActions(old=>({...old,[deviceId]:false}))}}
+  const control=async(deviceId:string,stop=false)=>{
+    if(inFlight.current.has(deviceId))return
+    inFlight.current.add(deviceId);setActions(old=>({...old,[deviceId]:true}))
+    try{
+      const body=stop?{deviceId,sessionId:sessions.get(deviceId)?.id}:{deviceId,allowAlipayFallback}
+      const response=await api<any>(`/water/${stop?'stop':'start'}`,{method:'POST',body:JSON.stringify(body)})
+      if(stop){
+        if(response.result)notifySettlement(response.sessionId,response.result)
+        else notify(response.message||'设备已停止')
+        setLocalSessions(old=>({...old,[deviceId]:null}))
+      }else{
+        setLocalSessions(old=>({...old,[deviceId]:{id:response.sessionId,device_id:deviceId,status:response.pending?'reconciling':'running',started_at:Date.now(),result:{uncertainStart:response.pending,paymentType:response.paymentType},canStop:true}}))
+        notify(response.message||'设备已启动')
+        if('Notification'in window&&Notification.permission==='default')void Notification.requestPermission()
+      }
+      // The command has returned. Don't keep this outlet locked behind a dashboard refresh.
+      void reload(true)
+    }catch(e){notify((e as Error).message);void reload(true)}finally{inFlight.current.delete(deviceId);setActions(old=>({...old,[deviceId]:false}))}
+  }
   const patch=async(id:string,payload:object)=>{try{await api('/devices/'+encodeURIComponent(id),{method:'PATCH',body:JSON.stringify(payload)});notify('设备设置已保存');await reload(true)}catch(e){notify((e as Error).message)}}
   const remove=async(id:string)=>{if(sessions.has(id)){notify('运行中的设备不能移除，请先停止取水');return}if(!confirm('确定移除这台设备吗？'))return;try{await api('/devices/'+encodeURIComponent(id),{method:'DELETE'});notify('设备已移除');await reload(true)}catch(e){notify((e as Error).message)}}
   const sync=async()=>{try{const x=await api<any>('/devices/sync',{method:'POST'});notify(`已更新 ${x.count} 台已添加设备的名称`);await reload(true)}catch(e){notify((e as Error).message)}}
@@ -162,13 +211,21 @@ function Water({data,onAccounts,reload,notify,notifySettlement}:{data:Dashboard;
     <div className="metrics three"><Metric icon={Gauge} label="今日消费" value={money(data.usage.today.amount)} sub={`约 ${data.usage.today.water||0} ml`}/><Metric icon={WalletCards} label="可用积分" value={String(data.account.availableScore)} sub={`约 ${money(data.account.availableScore/1000)}`}/><Metric icon={Sparkles} label="今日获得" value={`+${data.account.todayGained}`} sub="已核验积分变化"/></div>
     <section className="card span-2">
       <div className="section-head"><div><span className="eyebrow">设备控制</span><h2>取水设备</h2></div><div className="row"><button className="ghost small-button" onClick={sync}><RefreshCw/>同步名称</button><button className="primary small-button" onClick={()=>setAdding(true)}><Plus/>添加设备</button></div></div>
+      <label className="compact-switch water-payment">
+        <input type="checkbox" checked={allowAlipayFallback} disabled={Object.values(actions).some(Boolean)} onChange={e=>{
+          const enabled=e.target.checked
+          if(enabled)sessionStorage.setItem(fallbackKey,'yes');else sessionStorage.removeItem(fallbackKey)
+          setAllowAlipayFallback(enabled)
+        }}/>
+        <span><b>钱包支付失败时尝试支付宝免密</b><small>仅限当前账号和标签页。需已签约，积分抵扣后的差额可能从支付宝扣款。</small></span>
+      </label>
       {!data.devices.length?<Empty icon={Droplets} title="还没有设备" text="扫描设备二维码或手动输入编号后即可取水。"/>:<div className="device-list">{data.devices.map(device=>{
         const name=device.alias||device.officialName||`设备 ${device.deviceId.slice(-6)}`,session=sessions.get(device.deviceId),running=!!session&&!session.canRestart,action=!!actions[device.deviceId]
         const waterStatus=session?.status||''
         const statusLabel=waterStatus==='starting'?'启动中':waterStatus==='running'?'运行中':waterStatus==='stopping'?'停止中':waterStatus==='reconciling'?(session?.result.uncertainStart?'确认启动中':'确认停止中'):waterStatus==='settlement_pending'?'已停止':'处理中'
         const canStop=waterStatus==='running'||!!session?.canStop
         return <article className={'device-row '+(running?'running':'')} key={device.deviceId}>
-          <div className="device-icon"><Droplets/></div><div className="device-info"><div><h3>{name}</h3>{device.isDefault?<span className="mini-tag"><Star/>默认</span>:null}{running?<span className="mini-tag live"><i/>{statusLabel}</span>:null}</div><p>{device.deviceId}</p></div>
+          <div className="device-icon"><Droplets/></div><div className="device-info"><div><h3>{name}</h3>{device.isDefault?<span className="mini-tag"><Star/>默认</span>:null}{running?<span className="mini-tag live"><i/>{statusLabel}</span>:null}</div><p>{device.deviceId}{running&&paymentName(session?.result.paymentType)?` · ${paymentName(session?.result.paymentType)}`:''}</p></div>
           <div className="device-actions">{running?<button className="danger" disabled={action||!canStop} onClick={()=>control(device.deviceId,true)}>{canStop?<Square/>:<LoaderCircle className="spin"/>}{action?'正在停止':canStop?'停止':statusLabel}</button>:<button className="primary" disabled={action} onClick={()=>control(device.deviceId)}>{action?<LoaderCircle className="spin"/>:<Play/>}{action?'正在启动':'开始取水'}</button>}<button className="icon-button" title="设为默认" onClick={()=>patch(device.deviceId,{isDefault:true})}><Star/></button><button className="icon-button" title="设置别名" onClick={()=>{const alias=prompt('输入设备别名',device.alias||device.officialName);if(alias!==null)void patch(device.deviceId,{alias})}}><Pencil/></button><button className="icon-button danger-text" disabled={running} title={running?'请先等待当前取水流程结束':'移除'} onClick={()=>remove(device.deviceId)}><Trash2/></button></div>
         </article>})}</div>}
       <p className="helper"><CircleAlert/>积分自动抵扣固定开启，每次启动前都会确认。直接抵扣无需先兑换；也可在账单页将积分兑换到钱包。实际扣费与积分抵扣以官方完成账单为准。</p>
@@ -252,7 +309,7 @@ function Ledger({account,exchangePrompt,reloadDashboard,notify,onLogout,onAccess
   return <div className="page-grid ledger-page"><section className="balance-card span-all"><div><span className="eyebrow">积分与余额</span><h2>{account.availableScore.toLocaleString()} <small>积分</small></h2><p>约 {money(account.availableScore/1000)} · 钱包 {money(account.walletBalance)}</p></div><div className="score-ring"><Sparkles/><b>¥{(account.availableScore/1000+account.walletBalance).toFixed(2)}</b><span>综合可用</span></div></section>
     <section className="card span-all exchange-entry"><div><span className="eyebrow"><WalletCards/> 积分钱包</span><h2>兑换积分到钱包</h2><p>最新版客户端提供 100 / 1000 积分档位；兑换成功并核验官方账单后，余额会自动刷新。</p></div><button className="primary" onClick={()=>setExchangeOpen(true)}><WalletCards/>{account.pendingExchange?'核验上一笔兑换':'立即兑换'}</button></section>
     <section className="card span-all"><div className="section-head"><div><span className="eyebrow">明细记录</span><h2>账单与积分</h2></div><div className="ledger-actions"><button className="ghost small-button" disabled={syncing} onClick={()=>void sync(true)}><RefreshCw className={syncing?'spin':''}/>{syncing?'同步中':'同步账单'}</button><div className="segmented">{(['all','water','score'] as const).map(key=><button key={key} className={type===key?'active':''} onClick={()=>setType(key)}>{key==='all'?'全部':key==='water'?'接水账单':'积分明细'}</button>)}</div></div></div>
-      {!items.length&&!loading?<Empty icon={History} title="暂无记录" text="接水消费和积分变化会在此按时间展示。"/>:<div className="ledger-list">{items.map(item=><article key={item.id}><div className={'ledger-icon '+item.kind}>{item.kind==='water'?<Droplets/>:<Sparkles/>}</div><div><b>{item.title}</b><small>{date(item.occurred_at)}{item.water_ml?` · 约 ${item.water_ml}ml`:''}</small></div><strong className={item.score_change>0?'income':''}>{item.kind==='water'?money(item.amount_yuan):`${item.score_change>0?'+':''}${item.score_change} 积分`}</strong></article>)}</div>}
+      {!items.length&&!loading?<Empty icon={History} title="暂无记录" text="接水消费和积分变化会在此按时间展示。"/>:<div className="ledger-list">{items.map(item=><article key={item.id}><div className={'ledger-icon '+item.kind}>{item.kind==='water'?<Droplets/>:<Sparkles/>}</div><div><b>{item.title}</b><small>{date(item.occurred_at)}{item.water_ml?` · 约 ${item.water_ml}ml`:''}{item.kind==='water'?billSummary(item.details?.bill):''}</small></div><strong className={item.score_change>0?'income':''}>{item.kind==='water'?money(item.amount_yuan):`${item.score_change>0?'+':''}${item.score_change} 积分`}</strong></article>)}</div>}
       {more&&<button className="ghost wide" disabled={loading} onClick={()=>load(page+1,true)}>{loading?<LoaderCircle className="spin"/>:<Plus/>}加载更多</button>}
     </section>
     <section className="card span-all account-security-card"><div><span className="eyebrow"><ShieldCheck/> 账户安全</span><h2>访问口令</h2><p>修改后当前登录状态会失效，需要使用新口令重新登录。</p></div><button className="ghost" onClick={()=>{setChangingCode(true);onChangingAccessCode(true)}}><KeyRound/>修改口令</button></section>
@@ -261,17 +318,27 @@ function Ledger({account,exchangePrompt,reloadDashboard,notify,onLogout,onAccess
     {changingCode&&<AccessCodeChange onClose={()=>{setChangingCode(false);onChangingAccessCode(false)}} onDone={onAccessCodeChanged}/>}</div>
 }
 
-function Admin({authenticated,onAuthenticated,onBack}:{authenticated:boolean;onAuthenticated:()=>void;onBack:()=>void}){
-  const [ready,setReady]=useState(authenticated),[username,setUsername]=useState(''),[password,setPassword]=useState(''),[error,setError]=useState(''),[accounts,setAccounts]=useState<Account[]>([]),[editing,setEditing]=useState<Account|null>(null),[exchangeAccount,setExchangeAccount]=useState<Account|null>(null),[sms,setSms]=useState<SmsTarget|null>(null),[toast,setToast]=useState('')
-  const [taskSettings,setTaskSettings]=useState<TaskSettings>({cron:'15 9 * * *',enabled:true}),[settingsDraft,setSettingsDraft]=useState<TaskSettings>({cron:'15 9 * * *',enabled:true}),[settingsBusy,setSettingsBusy]=useState(false),[batchBusy,setBatchBusy]=useState(false)
+function Admin({onBack}:{onBack:()=>void}){
+  const [ready,setReady]=useState<boolean|null>(null),[username,setUsername]=useState(''),[password,setPassword]=useState(''),[error,setError]=useState(''),[accounts,setAccounts]=useState<Account[]>([]),[editing,setEditing]=useState<Account|null>(null),[exchangeAccount,setExchangeAccount]=useState<Account|null>(null),[sms,setSms]=useState<SmsTarget|null>(null),[toast,setToast]=useState('')
+  const [taskSettings,setTaskSettings]=useState<TaskSettings>({cron:'15 9 * * *',enabled:true,intervalSeconds:60}),[settingsDraft,setSettingsDraft]=useState<TaskSettings>({cron:'15 9 * * *',enabled:true,intervalSeconds:60}),[settingsBusy,setSettingsBusy]=useState(false),[batchBusy,setBatchBusy]=useState(false)
   const [taskRuns,setTaskRuns]=useState<AdminTaskRun[]>([]),[activeCount,setActiveCount]=useState(0),[openRun,setOpenRun]=useState<number|null>(null)
   const load=useCallback(async()=>{const x=await api<any>('/admin/accounts');setAccounts(x.items)},[])
-  const loadTaskSettings=useCallback(async()=>{const x=await api<TaskSettings>('/admin/task-settings');const next={cron:x.cron||'15 9 * * *',enabled:x.enabled!==false};setTaskSettings(next);setSettingsDraft(next)},[])
+  const loadTaskSettings=useCallback(async()=>{const x=await api<TaskSettings>('/admin/task-settings');const next={cron:x.cron||'15 9 * * *',enabled:x.enabled!==false,intervalSeconds:x.intervalSeconds||60};setTaskSettings(next);setSettingsDraft(next)},[])
   const loadTaskRuns=useCallback(async()=>{const x=await api<any>('/admin/tasks');setTaskRuns(x.items||[]);setActiveCount(Number(x.activeCount||0))},[])
+  useEffect(()=>{void api('/admin/me').then(()=>setReady(true)).catch(()=>setReady(false))},[])
   useEffect(()=>{if(!ready)return;void load().catch(e=>setToast((e as Error).message));void loadTaskSettings().catch(e=>setToast((e as Error).message));void loadTaskRuns().catch(e=>setToast((e as Error).message))},[ready,load,loadTaskSettings,loadTaskRuns])
-  useEffect(()=>{if(!ready)return;const id=setInterval(()=>void loadTaskRuns().catch(()=>{}),activeCount>0?2000:12000);return()=>clearInterval(id)},[ready,activeCount,loadTaskRuns])
-  const login=async(e:React.FormEvent)=>{e.preventDefault();setError('');try{await api('/auth/admin',{method:'POST',body:JSON.stringify({username,password})});setReady(true);onAuthenticated()}catch(e){setError((e as Error).message)}}
-  const exit=async()=>{await api('/auth/logout',{method:'POST'}).catch(()=>{});setReady(false);onBack()}
+  useEffect(()=>{
+    if(!ready)return
+    const id=setInterval(()=>void loadTaskRuns().catch(e=>{
+      if(e.status!==401)return
+      setReady(false);setAccounts([]);setTaskRuns([]);setSms(null);setEditing(null);setExchangeAccount(null)
+      setError('后台登录已失效，请重新登录')
+    }),activeCount>0?2000:12000)
+    return()=>clearInterval(id)
+  },[ready,activeCount,loadTaskRuns])
+  const login=async(e:React.FormEvent)=>{e.preventDefault();setError('');try{await api('/auth/admin',{method:'POST',body:JSON.stringify({username,password})});setPassword('');setReady(true)}catch(e){setError((e as Error).message)}}
+  const exit=async()=>{try{await api('/admin/logout',{method:'POST'});onBack()}catch{setToast('退出后台失败，请检查网络后重试')}}
+  if(ready===null)return <div className="splash"><div className="brand-mark"><Droplets/></div><LoaderCircle className="spin"/></div>
   if(!ready)return <main className="login-page"><button className="back-link" onClick={onBack}>← 返回用户端</button><section className="login-card admin-login"><div className="eyebrow"><UserRoundCog/> 管理后台</div><h2>管理员登录</h2><p className="muted">连续 5 次失败将进入安全冷却，请使用至少 9 位且不含常见弱口令的密码。</p><form onSubmit={login}><label>管理员账号<input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" autoFocus/></label><label>管理员密码<PasswordField value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password"/></label>{error&&<div className="inline-error"><CircleAlert size={16}/>{error}</div>}<button className="primary wide" disabled={!username||!password}><ShieldCheck/>进入后台</button></form></section></main>
   const save=async(data:any)=>{try{if(editing)await api('/admin/accounts/'+editing.id,{method:'PATCH',body:JSON.stringify(data)});else await api('/admin/accounts',{method:'POST',body:JSON.stringify(data)});setEditing(null);setToast('账号设置已保存');await load()}catch(e){setToast((e as Error).message)}}
   const remove=async(id:number)=>{if(!confirm('删除账号后设备、账单和任务记录都会删除，确定继续？'))return;try{await api('/admin/accounts/'+id,{method:'DELETE'});await load()}catch(e){setToast((e as Error).message)}}
@@ -280,14 +347,14 @@ function Admin({authenticated,onAuthenticated,onBack}:{authenticated:boolean;onA
   const stopTask=async(id:number)=>{if(!confirm('强制停止会立即释放账号供登录和取水。已经送达上游但尚未返回的积分请求可能要等下次同步确认，确定继续？'))return;try{const x=await api<any>('/admin/tasks/'+id+'/stop',{method:'POST'});setToast(x.message||'任务已强制停止');await loadTaskRuns()}catch(e){setToast((e as Error).message)}}
   const retryTask=async(id:number)=>{try{const x=await api<any>('/admin/tasks/'+id+'/retry',{method:'POST'});setToast(x.message||'已重新执行');await loadTaskRuns()}catch(e){setToast((e as Error).message)}}
   const runAll=async()=>{setBatchBusy(true);try{const x=await api<any>('/admin/tasks/run-all',{method:'POST'});setToast(x.message||'已将所有可运行账号加入串行积分任务队列');await loadTaskRuns()}catch(e){setToast((e as Error).message)}finally{setBatchBusy(false)}}
-  const saveTaskSettings=async()=>{setSettingsBusy(true);try{const x=await api<TaskSettings>('/admin/task-settings',{method:'PATCH',body:JSON.stringify(settingsDraft)});const next={cron:x.cron||settingsDraft.cron,enabled:x.enabled!==false};setTaskSettings(next);setSettingsDraft(next);setToast('定时积分计划已保存')}catch(e){setToast((e as Error).message)}finally{setSettingsBusy(false)}}
+  const saveTaskSettings=async()=>{setSettingsBusy(true);try{const x=await api<TaskSettings>('/admin/task-settings',{method:'PATCH',body:JSON.stringify(settingsDraft)});const next={cron:x.cron||settingsDraft.cron,enabled:x.enabled!==false,intervalSeconds:x.intervalSeconds||settingsDraft.intervalSeconds};setTaskSettings(next);setSettingsDraft(next);setToast('定时积分计划和任务间隔已保存')}catch(e){setToast((e as Error).message)}finally{setSettingsBusy(false)}}
   const resetAccessCode=async(account:Account)=>{if(!confirm(`确定将 ${account.name}（${account.phone}）的访问口令重置为 life798？\n\n现有登录状态会失效，用户可使用该默认口令重新登录且无需强制修改。`))return;try{const x=await api<any>('/admin/accounts/'+account.id+'/reset-access-code',{method:'POST'});setToast(x.message||'访问口令已重置为 life798');await load()}catch(e){setToast((e as Error).message)}}
   const releaseWater=async(id:number)=>{if(!confirm('仅当实体设备已经停止时才能释放。未匹配账单将保留为人工核对，确定继续？'))return;try{const x=await api<any>('/admin/accounts/'+id+'/water/release',{method:'POST'});setToast(x.message);await load()}catch(e){setToast((e as Error).message)}}
   return <div className="admin-shell"><header className="admin-top"><div className="side-brand"><div className="brand-mark small"><Droplets/></div><div><b>生活 798</b><small>管理控制台</small></div></div><button className="ghost" onClick={exit}><LogOut/>退出后台</button></header><main className="admin-main"><div className="admin-title"><div><span className="eyebrow">多账号自动化</span><h1>账号与授权</h1><p>集中管理登录状态、授权周期和定时积分任务。</p></div><div className="row"><button className="ghost" onClick={()=>setSms({})}><Smartphone/>短信验证账号</button><button className="primary" onClick={()=>setEditing({} as Account)}><Plus/>添加账号</button></div></div>
     <div className="admin-summary"><Metric icon={UserRoundCog} label="账号总数" value={String(accounts.length)} sub={`${accounts.filter(x=>x.enabled).length} 个已启用`}/><Metric icon={ShieldCheck} label="双端有效" value={String(accounts.filter(x=>x.userLoginState==='valid'&&x.appLoginState==='valid').length)} sub="可运行完整任务"/><Metric icon={Activity} label="自动任务" value={String(accounts.filter(x=>x.autoTasks).length)} sub={taskSettings.enabled?`计划 ${taskSettings.cron}`:'定时计划已暂停'}/></div>
-    <section className="card admin-automation-card"><div className="automation-settings"><div><span className="eyebrow"><CalendarClock/> 定时计划</span><h2>积分任务调度</h2><p>已登录且启用的账号自动加入计划；所有账号逐一串行，遇到频控会冷却并自动续跑。</p></div><label className="switch-row"><span><b>启用定时任务</b><small>关闭后仍可手动批量运行</small></span><input type="checkbox" checked={settingsDraft.enabled} onChange={e=>setSettingsDraft({...settingsDraft,enabled:e.target.checked})}/></label><label>每日执行时间<input type="time" step="60" value={cronToTime(settingsDraft.cron)} onChange={e=>{if(e.target.value)setSettingsDraft({...settingsDraft,cron:timeToCron(e.target.value)})}}/><small className="field-hint">使用 Asia/Shanghai 时区，每天在所选时间运行一次。</small></label><button className="ghost" disabled={settingsBusy||!settingsDraft.cron.trim()} onClick={saveTaskSettings}>{settingsBusy?<LoaderCircle className="spin"/>:<CircleCheck/>}{settingsBusy?'保存中':'保存定时计划'}</button></div><div className="automation-run"><div className="task-orb"><Sparkles/></div><h2>批量领取积分</h2><p>立即为所有符合条件的账号执行签到与积分任务，并在下方查看逐账号进度和核验结果。</p><button className="primary wide large" disabled={batchBusy} onClick={runAll}>{batchBusy?<LoaderCircle className="spin"/>:<Play/>}{batchBusy?'正在提交':'立即运行全部账号'}</button></div></section>
+    <section className="card admin-automation-card"><div className="automation-settings"><div><span className="eyebrow"><CalendarClock/> 定时计划</span><h2>积分任务调度</h2><p>已登录且启用的账号自动加入计划；所有账号逐一串行，遇到频控会冷却并自动续跑。</p></div><label className="switch-row"><span><b>启用定时任务</b><small>关闭后仍可手动批量运行</small></span><input type="checkbox" checked={settingsDraft.enabled} onChange={e=>setSettingsDraft({...settingsDraft,enabled:e.target.checked})}/></label><label>每日执行时间<input type="time" step="60" value={cronToTime(settingsDraft.cron)} onChange={e=>{if(e.target.value)setSettingsDraft({...settingsDraft,cron:timeToCron(e.target.value)})}}/><small className="field-hint">使用 Asia/Shanghai 时区，每天在所选时间运行一次。</small></label><label>全局积分任务间隔<select value={settingsDraft.intervalSeconds} onChange={e=>setSettingsDraft({...settingsDraft,intervalSeconds:Number(e.target.value)})}>{[...new Set([5,8,15,30,60,90,120,180,300,settingsDraft.intervalSeconds])].sort((a,b)=>a-b).map(seconds=><option key={seconds} value={seconds}>{seconds} 秒</option>)}</select><small className="field-hint">所有账号共用服务器出口并串行提交；较短间隔可能触发平台限流。限流保护仍会等待并恢复。</small></label><button className="ghost" disabled={settingsBusy||!settingsDraft.cron.trim()} onClick={saveTaskSettings}>{settingsBusy?<LoaderCircle className="spin"/>:<CircleCheck/>}{settingsBusy?'保存中':'保存任务设置'}</button></div><div className="automation-run"><div className="task-orb"><Sparkles/></div><h2>批量领取积分</h2><p>立即为所有符合条件的账号执行签到与积分任务，并在下方查看逐账号进度和核验结果。</p><button className="primary wide large" disabled={batchBusy} onClick={runAll}>{batchBusy?<LoaderCircle className="spin"/>:<Play/>}{batchBusy?'正在提交':'立即运行全部账号'}</button></div></section>
     <section className="card admin-table-card"><div className="section-head"><div><span className="eyebrow">账号池</span><h2>所有账号</h2></div><button className="icon-button" onClick={()=>void load().catch(e=>setToast((e as Error).message))}><RefreshCw/></button></div><div className="admin-table"><div className="table-head"><span>账号</span><span>登录状态</span><span>授权</span><span>积分</span><span>自动任务</span><span>操作</span></div>{accounts.map(a=><article key={a.id}><span><b>{a.name}</b><small>{a.phone}</small><small>{a.hasAccessCode?'访问口令已设置':'未设置访问口令'}</small>{a.pendingWater&&<small className="danger-text">取水账单待核验</small>}{a.pendingExchange&&<small className="danger-text">积分兑换待核验</small>}</span><span className="login-pills"><button className="status-auth-button" title="重新认证用水端" onClick={()=>setSms({phone:a.phone,platform:'app'})}><LoginStatusPill state={a.appLoginState} label="用水" compact/></button><button className="status-auth-button" title="重新认证积分端" onClick={()=>setSms({phone:a.phone,platform:'main'})}><LoginStatusPill state={a.userLoginState} label="积分" compact/></button><small>点击对应状态即可重新认证</small></span><span><b>{a.authUntil>Date.now()?'有效':'已到期'}</b><small>{day(a.authUntil)}</small></span><span><b>{a.availableScore}</b><small>约 {money(a.availableScore/1000)}</small></span><span><b>{a.autoTasks?'已加入计划':'等待重新登录'}</b><small>{a.enabled?'账号启用':'账号禁用'}</small></span><span className="row actions"><button className="icon-button" title="立即运行该账号" onClick={()=>run(a.id)}><Play/></button><button className="icon-button" title={a.pendingExchange?'核验待处理的积分兑换':'兑换积分到钱包'} onClick={()=>setExchangeAccount(a)}><WalletCards/></button><button className="icon-button" title="重置为默认访问口令" onClick={()=>resetAccessCode(a)}><KeyRound/></button>{a.pendingWater&&<button className="icon-button danger-text" title="确认设备已停止并释放待核验作业" onClick={()=>releaseWater(a.id)}><CircleAlert/></button>}<button className="icon-button" title="编辑" onClick={()=>setEditing(a)}><Pencil/></button><button className="icon-button danger-text" title="删除" onClick={()=>remove(a.id)}><Trash2/></button></span></article>)}</div></section>
-    <section className="card admin-task-runs"><div className="section-head"><div><span className="eyebrow">任务中心</span><h2>最近运行记录</h2><p>{activeCount>0?`${activeCount} 个账号正在执行，页面会自动刷新。`:'批量和单账号任务的进度、日志及积分核验结果。'}</p></div><button className="icon-button" onClick={()=>void loadTaskRuns().catch(e=>setToast((e as Error).message))}><RefreshCw className={activeCount>0?'spin':''}/></button></div>{!taskRuns.length?<Empty icon={History} title="暂无运行记录" text="定时任务或手动任务运行后会显示在这里。"/>:<div className="run-list">{taskRuns.map(run=><article key={run.id} className="run-item"><div className="run-summary"><button className="run-toggle" onClick={()=>setOpenRun(openRun===run.id?null:run.id)}><span className={'run-state '+run.status}>{run.status==='success'?<CircleCheck/>:run.status==='running'?<LoaderCircle className="spin"/>:run.status==='paused'?<Pause/>:run.status==='stopped'?<Square/>:<CircleAlert/>}</span><span><b>{run.accountName||run.accountPhone||'未知账号'} · {run.message||'积分任务'}</b><small>{date(run.started_at)} · {run.status==='running'?`${run.progress}%`:run.status==='success'?`已核验 +${run.gained} 积分`:run.status==='pending'?'等待后续处理':run.status==='paused'?'已暂停，可重新执行':run.status==='stopped'?'已强制停止，账号已释放':'执行失败'}</small></span><ChevronRight className={openRun===run.id?'rotate':''}/></button><div className="run-actions">{run.status==='running'?<><button className="icon-button" title="安全暂停：等待已发请求返回" aria-label="安全暂停任务" disabled={!!run.pause_requested} onClick={()=>pauseTask(run.id)}>{run.pause_requested?<LoaderCircle className="spin"/>:<Pause/>}</button><button className="icon-button danger-text" title="强制停止并立即释放账号" aria-label="强制停止任务" onClick={()=>stopTask(run.id)}><Square/></button></>:<button className="icon-button" title="从最新进度重新执行" aria-label="从最新进度重新执行" onClick={()=>retryTask(run.id)}><RotateCcw/></button>}</div></div>{openRun===run.id&&<div className="run-log">{run.log?.length?run.log.map((line,i)=><p key={i}>{line}</p>):<p>暂无详细日志</p>}</div>}</article>)}</div>}</section>
+    <section className="card admin-task-runs"><div className="section-head"><div><span className="eyebrow">任务中心</span><h2>最近运行记录</h2><p>{activeCount>0?`${activeCount} 个账号正在执行，页面会自动刷新。`:'批量和单账号任务的进度、日志及积分核验结果。'}</p></div><button className="icon-button" onClick={()=>void loadTaskRuns().catch(e=>setToast((e as Error).message))}><RefreshCw className={activeCount>0?'spin':''}/></button></div>{!taskRuns.length?<Empty icon={History} title="暂无运行记录" text="定时任务或手动任务运行后会显示在这里。"/>:<div className="run-list">{taskRuns.map(run=><article key={run.id} className="run-item"><div className="run-summary"><button className="run-toggle" onClick={()=>setOpenRun(openRun===run.id?null:run.id)}><span className={'run-state '+run.status}>{run.status==='success'?<CircleCheck/>:run.status==='running'?<LoaderCircle className="spin"/>:run.status==='paused'?<Pause/>:run.status==='stopped'?<Square/>:<CircleAlert/>}</span><span><b>{run.accountName||run.accountPhone||'未知账号'} · {run.message||'积分任务'}</b><small>{date(run.started_at)} · {run.status==='running'?`${run.progress}%`:run.status==='success'?`已核对 +${run.gained} 积分`:run.status==='partial'?`部分完成 · 已核对 +${run.gained} 积分`:run.status==='skipped'?'平台要求实际观看，已跳过':run.status==='pending'?'待核验，请勿重复提交':run.status==='paused'?'已暂停，可重新执行':run.status==='stopped'?'已强制停止，账号已释放':'执行失败'}</small></span><ChevronRight className={openRun===run.id?'rotate':''}/></button><div className="run-actions">{run.status==='running'?<><button className="icon-button" title="安全暂停：等待已发请求返回" aria-label="安全暂停任务" disabled={!!run.pause_requested} onClick={()=>pauseTask(run.id)}>{run.pause_requested?<LoaderCircle className="spin"/>:<Pause/>}</button><button className="icon-button danger-text" title="强制停止并立即释放账号" aria-label="强制停止任务" onClick={()=>stopTask(run.id)}><Square/></button></>:<button className="icon-button" title="从最新进度重新执行" aria-label="从最新进度重新执行" onClick={()=>retryTask(run.id)}><RotateCcw/></button>}</div></div>{openRun===run.id&&<div className="run-log">{run.log?.length?run.log.map((line,i)=><p key={i}>{line}</p>):<p>暂无详细日志</p>}</div>}</article>)}</div>}</section>
   </main>{editing&&<AccountEditor account={editing.id?editing:null} onClose={()=>setEditing(null)} onSave={save}/>} {exchangeAccount&&<ScoreExchange account={exchangeAccount} endpoint={`/admin/accounts/${exchangeAccount.id}/score-exchange`} releaseEndpoint={`/admin/accounts/${exchangeAccount.id}/score-exchange/release`} onClose={()=>setExchangeAccount(null)} onDone={async message=>{setExchangeAccount(null);setToast(message);await load()}}/>} {sms&&<SmsWizard initialPhone={sms.phone} initialPlatform={sms.platform} onClose={()=>setSms(null)} onDone={async()=>{setSms(null);setToast('对应端重新认证完成');await load()}}/>}{toast&&<Toast message={toast} onClose={()=>setToast('')}/>}</div>
 }
 
@@ -342,12 +409,52 @@ function AccountEditor({account,onClose,onSave}:{account:Account|null;onClose:()
 }
 
 function SmsWizard({initialPhone='',initialPlatform='main',onClose,onDone}:{initialPhone?:string;initialPlatform?:'main'|'app';onClose:()=>void;onDone:()=>void}){
-  const [step,setStep]=useState(1),[platform,setPlatform]=useState<'main'|'app'>(initialPlatform),[phone,setPhone]=useState(initialPhone),[graph,setGraph]=useState(''),[sms,setSms]=useState(''),[challengeId,setChallengeId]=useState(''),[days,setDays]=useState(''),[captcha,setCaptcha]=useState<{key:string;image:string}|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)
-  const refresh=async()=>{setCaptcha(await api('/admin/captcha'))};useEffect(()=>{void refresh()},[])
-  const send=async()=>{setBusy(true);setError('');try{const response=await api<any>('/admin/sms',{method:'POST',body:JSON.stringify({phone,graphCode:graph,key:captcha?.key,platform})});setChallengeId(response.challengeId||'');setStep(2)}catch(e){setError((e as Error).message);void refresh()}finally{setBusy(false)}}
+  const [step,setStep]=useState(1),[platform,setPlatform]=useState<'main'|'app'>(initialPlatform),[phone,setPhone]=useState(initialPhone),[graph,setGraph]=useState(''),[sms,setSms]=useState(''),[challengeId,setChallengeId]=useState(''),[days,setDays]=useState(''),[captcha,setCaptcha]=useState<{key:string;image:string;loginVersion?:string|null}|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false)
+  const [loadingImage,setLoadingImage]=useState(false)
+  const refresh=useCallback(async()=>{
+    setGraph('');setCaptcha(null);setLoadingImage(true)
+    try{setCaptcha(await api('/admin/captcha'))}
+    catch(e){setError((e as Error).message)}
+    finally{setLoadingImage(false)}
+  },[])
+  useEffect(()=>{void refresh()},[refresh])
+  const send=async()=>{
+    if(!captcha||busy||loadingImage)return
+    setBusy(true);setError('')
+    try{
+      const response=await api<{challengeId:string}>('/admin/sms',{method:'POST',body:JSON.stringify({phone,graphCode:graph.trim(),key:captcha.key,platform})})
+      setChallengeId(response.challengeId);setStep(2)
+    }catch(e){
+      setError((e as Error).message)
+      if(!String((e as {code?:string}).code).startsWith('UPSTREAM_'))await refresh()
+    }finally{setBusy(false)}
+  }
   const daysNumber=days===''?null:Number(days),daysValid=daysNumber===null||Number.isInteger(daysNumber)&&daysNumber>=1&&daysNumber<=3650
-  const verify=async()=>{setBusy(true);setError('');try{await api('/admin/verify',{method:'POST',body:JSON.stringify({phone,smsCode:sms,platform,challengeId,...(daysNumber!==null?{days:daysNumber}:{})})});onDone()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
-  return <div className="modal-backdrop"><section className="modal"><button className="modal-close" onClick={onClose}><X/></button><span className="eyebrow">对应端重新验证</span><h2>{step===1?'发送短信验证码':'验证并保存账号'}</h2><p className="muted">积分端与用水端需分别验证；本次更新不会覆盖另一个端的登录信息。</p>{step===1?<><div className="segmented platform-select"><button className={platform==='main'?'active':''} onClick={()=>setPlatform('main')}>积分端</button><button className={platform==='app'?'active':''} onClick={()=>setPlatform('app')}>用水端</button></div><label>手机号<input value={phone} readOnly={!!initialPhone} onChange={e=>setPhone(e.target.value.replace(/\D/g,'').slice(0,11))}/>{initialPhone&&<small className="field-hint">正在重新认证该账号，手机号已锁定。</small>}</label><label>图形验证码<div className="captcha-row"><input value={graph} onChange={e=>setGraph(e.target.value)}/>{captcha&&<button onClick={refresh}><img src={captcha.image}/></button>}</div></label><button className="primary wide" disabled={busy||phone.length!==11||!graph} onClick={send}>{busy?<LoaderCircle className="spin"/>:<Bell/>}发送{platform==='main'?'积分端':'用水端'}短信</button></>:<><label>短信验证码<input inputMode="numeric" value={sms} onChange={e=>setSms(e.target.value.replace(/\D/g,''))}/></label><div className="default-code-notice"><KeyRound/><span><b>新账号初始口令：life798</b><small>默认口令可长期使用；已有账号的访问口令保持不变。</small></span></div><label>续期天数（可选）<input type="number" min="1" max="3650" value={days} onChange={e=>setDays(e.target.value)} placeholder="已有账号留空不变；新账号留空为 30 天"/></label><button className="primary wide" disabled={busy||sms.length<4||!challengeId||!daysValid} onClick={verify}>{busy?<LoaderCircle className="spin"/>:<BadgeCheck/>}完成{platform==='main'?'积分端':'用水端'}验证</button></>}{error&&<div className="inline-error"><CircleAlert/>{error}</div>}</section></div>
+  const verify=async()=>{
+    if(!challengeId||busy)return
+    setBusy(true);setError('')
+    try{
+      await api('/admin/verify',{method:'POST',body:JSON.stringify({phone,smsCode:sms,platform,challengeId,...(daysNumber!==null?{days:daysNumber}:{})})})
+      onDone()
+    }catch(e){
+      // The server consumes a challenge before verification. Never resend it.
+      setError((e as Error).message);setSms('');setChallengeId('');setStep(1);setGraph('');setCaptcha(null)
+    }finally{setBusy(false)}
+  }
+  return <div className="modal-backdrop"><section className="modal"><button className="modal-close" onClick={onClose}><X/></button><span className="eyebrow">{platform==='app'?'用水端':'积分端'}验证{captcha?.loginVersion?` · 登录版本 ${captcha.loginVersion}`:captcha?.loginVersion===null?' · 演示模式':''}</span>
+    <h2>{step===1?'发送短信验证码':'验证并保存账号'}</h2>
+    <p className="muted">积分端与用水端需分别验证；本次只更新所选端的登录信息。</p>
+    {step===1?<>
+      <div className="segmented platform-select">
+        <button disabled={busy} className={platform==='main'?'active':''} onClick={()=>setPlatform('main')}>积分端</button>
+        <button disabled={busy} className={platform==='app'?'active':''} onClick={()=>setPlatform('app')}>用水端</button>
+      </div>
+      <label>手机号<input value={phone} readOnly={busy||!!initialPhone} onChange={e=>setPhone(e.target.value.replace(/\D/g,'').slice(0,11))}/>{initialPhone&&<small className="field-hint">正在重新认证该账号，手机号已锁定。</small>}</label>
+      <label>图形验证码<div className="captcha-row">
+        <input disabled={busy||!captcha} value={graph} onChange={e=>setGraph(e.target.value)}/>
+        <button disabled={busy||loadingImage} onClick={()=>{setError('');void refresh()}} aria-label="刷新图形验证码">{captcha?<img alt="图形验证码" src={captcha.image}/>:loadingImage?'加载中':'重新获取'}</button>
+      </div></label>
+      <button className="primary wide" disabled={busy||!captcha||phone.length!==11||!graph.trim()} onClick={send}>{busy?<LoaderCircle className="spin"/>:<Bell/>}发送{platform==='main'?'积分端':'用水端'}短信</button></>:<><label>短信验证码<input inputMode="numeric" value={sms} onChange={e=>setSms(e.target.value.replace(/\D/g,''))}/></label><div className="default-code-notice"><KeyRound/><span><b>新账号初始口令：life798</b><small>默认口令可长期使用；已有账号的访问口令保持不变。</small></span></div><label>续期天数（可选）<input type="number" min="1" max="3650" value={days} onChange={e=>setDays(e.target.value)} placeholder="已有账号留空不变；新账号留空为 30 天"/></label><button className="primary wide" disabled={busy||sms.length<4||!challengeId||!daysValid} onClick={verify}>{busy?<LoaderCircle className="spin"/>:<BadgeCheck/>}完成{platform==='main'?'积分端':'用水端'}验证</button></>}{error&&<div className="inline-error"><CircleAlert/>{error}</div>}</section></div>
 }
 
 if('serviceWorker'in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}))

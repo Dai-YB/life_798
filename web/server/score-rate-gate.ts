@@ -24,14 +24,29 @@ export class ScoreGatePauseError extends Error {
 export class ScoreSubmissionGate {
   private tail: Promise<void> = Promise.resolve()
   private nextAllowedAt = 0
+  private cooldownUntil = 0
+  private lastSubmittedAt: number | null = null
+  private minIntervalMs: number
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly usesCustomSleep: boolean
 
   constructor(private readonly options: GateOptions) {
+    this.minIntervalMs = Math.max(0, options.minIntervalMs)
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)))
     this.usesCustomSleep = !!options.sleep
+  }
+
+  setMinIntervalMs(value: number) {
+    if (!Number.isFinite(value) || value < 0) throw new Error('积分任务最小间隔无效')
+    this.minIntervalMs = value
+    this.nextAllowedAt = Math.max(this.cooldownUntil, this.lastSubmittedAt === null ? 0 : this.lastSubmittedAt + value)
+  }
+
+  deferFor(ms: number) {
+    this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + ms)
+    this.nextAllowedAt = Math.max(this.nextAllowedAt, this.cooldownUntil)
   }
 
   private wait(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -63,24 +78,35 @@ export class ScoreSubmissionGate {
     signal?: AbortSignal
   ): Promise<T> {
     const notBefore = this.now() + Math.max(0, initialDelayMs)
-    const execute = async () => {
-      const spacingWait = Math.max(0, Math.max(this.nextAllowedAt, notBefore) - this.now())
-      if (spacingWait > 0) {
+    const waitForSpacing = async () => {
+      while (true) {
+        const spacingWait = Math.max(0, Math.max(this.nextAllowedAt, notBefore) - this.now())
+        if (spacingWait <= 0) return true
         onEvent({ type: 'spacing', waitMs: spacingWait })
-        if (!await this.wait(spacingWait, signal)) throw new ScoreGatePauseError()
+        if (!await this.wait(spacingWait, signal)) return false
       }
+    }
+    // A transport error does not establish that the write never reached upstream.
+    const attempt = async () => {
+      try { return await send() }
+      finally {
+        this.lastSubmittedAt = this.now()
+        this.nextAllowedAt = Math.max(this.cooldownUntil, this.lastSubmittedAt + this.minIntervalMs)
+      }
+    }
+    const execute = async () => {
+      if (!await waitForSpacing()) throw new ScoreGatePauseError()
 
       if (signal?.aborted) throw new ScoreGatePauseError()
 
-      let response = await send()
-      this.nextAllowedAt = this.now() + this.options.minIntervalMs
+      let response = await attempt()
 
       for (let index = 0; response?.code === -98 && index < this.options.rateLimitBackoffMs.length; index++) {
         // Once the write has reached upstream, return its real result when a
         // pause arrives. The caller can persist the rate-limit cooldown without
         // retrying or losing an already accepted response.
         if (signal?.aborted) {
-          this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + this.options.rateLimitBackoffMs[index])
+          this.deferFor(this.options.rateLimitBackoffMs[index])
           return response
         }
         const cooldownWait = Math.max(
@@ -94,11 +120,11 @@ export class ScoreSubmissionGate {
           maxRetries: this.options.rateLimitBackoffMs.length
         })
         if (!await this.wait(cooldownWait, signal)) {
-          this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + cooldownWait)
+          this.deferFor(cooldownWait)
           return response
         }
-        response = await send()
-        this.nextAllowedAt = this.now() + this.options.minIntervalMs
+        if (!await waitForSpacing() || signal?.aborted) return response
+        response = await attempt()
       }
 
       return response

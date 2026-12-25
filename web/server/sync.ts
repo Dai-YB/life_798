@@ -41,6 +41,7 @@ export interface SyncAccountResult {
 export interface SettlementResult {
   [key: string]: unknown
   amount: number
+  paidAmount: number
   score: number
   waterMl: number
   seconds: number
@@ -570,7 +571,7 @@ export async function findSettlementForSession(accountId: number, sessionId: num
     const billId = detail.id || record.id
     const neighbours = db.prepare(`SELECT id,device_id,status,started_at,result FROM water_sessions WHERE account_id=? AND started_at<=? AND started_at>=? AND status<>'failed'`)
       .all(accountId, time + 5000, session.started_at - 24 * 60 * 60_000) as WaterBillSession[]
-    if (waterBillOwner(neighbours, { id: billId, deviceId: detail.dev?.id || '', createdAt: detail.ctime, completedAt: time }) !== session.id) continue
+    if (waterBillOwner(neighbours, { id: billId, deviceId: detail.dev?.id || '', paymentType: detail.type, createdAt: detail.ctime, completedAt: time }) !== session.id) continue
     const occurredAt = detail.utime ?? record.time ?? detail.ctime ?? checkedAt
     const persisted = persistWaterBill(accountId, billId, detail, occurredAt, session.id)
     if (!persisted.result) continue
@@ -579,6 +580,7 @@ export async function findSettlementForSession(accountId: number, sessionId: num
     const seconds = Math.max(1, Math.round((occurredAt - session.started_at) / 1000))
     return {
       amount: persisted.result.amount,
+      paidAmount: detail.payment,
       score: persisted.result.score,
       waterMl: persisted.result.waterMl,
       seconds,

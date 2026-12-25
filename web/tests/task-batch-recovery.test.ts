@@ -30,6 +30,7 @@ describe('积分任务批次与登录失效', () => {
           return reply({ code: -99, msg: '登录已过期' })
         }
         if (path.startsWith('/acc/score/score-lst')) return reply({ code: 0, data: [] })
+        if (path.startsWith('/acc/score/acc-score')) return reply({ code: 0, data: { validScore: token === 'expired-app-token' ? 100 : 50, totalScore: token === 'expired-app-token' ? 100 : 50, limits: [] } })
         if (path.startsWith('/acc/score/mission-lst')) {
           const body = token === 'expired-app-token'
             ? { missions: [{ refId: 'R1', name: '浏览任务', score: 10, limit: 3 }], dailyRSP: { adId: 'DAILY', score: 5 }, accScoreRsp: { validScore: 100, totalScore: 100, limits: [], daily: { week: 0 } } }

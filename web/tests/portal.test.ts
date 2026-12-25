@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Server } from 'node:http'
+import { CookieJar } from 'jsdom'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({ busy: new Set<string>(), stopped: [] as string[], delayBills: false, holdSettlement: null as (() => Promise<null>) | null }))
@@ -18,15 +19,17 @@ vi.mock('../server/upstream.js', async importOriginal => {
 vi.mock('../server/sync.js', () => ({ syncAccountSnapshot: async () => ({}), findSettlementForSession: async () => state.holdSettlement ? state.holdSettlement() : null }))
 
 describe('多账号会话与多接水口 HTTP 流程', () => {
-  let server: Server, base = '', directory = '', cookie = ''
+  let server: Server, base = '', directory = ''
+  const browser = new CookieJar()
+  const adminLogin = { username: 'portal-test', password: 'Fixture!Only2026' }
   let database: typeof import('../server/db.js')
   let application: typeof import('../server/index.js')
   let a = 0, b = 0, c = 0
   const firstDevice = '460088696945', secondDevice = '460088696946'
-  async function request(path: string, body?: unknown, accountId?: number) {
-    const response = await fetch(base + '/api' + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie, ...(accountId ? { 'X-Account-Id': String(accountId) } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) })
-    const setCookie = response.headers.get('set-cookie')
-    if (setCookie) cookie = setCookie.split(';')[0]
+  async function request(path: string, body?: unknown, accountId?: number, jar = browser) {
+    const url = base + '/api' + path
+    const response = await fetch(url, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', Cookie: jar.getCookieStringSync(url), ...(accountId ? { 'X-Account-Id': String(accountId) } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) })
+    for (const value of response.headers.getSetCookie()) jar.setCookieSync(value, url)
     return { status: response.status, data: await response.json() as any }
   }
   const login = (phone: string) => request('/auth/login', { phone, code: 'life798' })
@@ -36,6 +39,9 @@ describe('多账号会话与多接水口 HTTP 流程', () => {
     process.env.MASTER_KEY = 'portal-test-key-0123456789-abcdefgh'
     process.env.DEMO_MODE = 'true'
     process.env.PUBLIC_ORIGIN = ''
+    process.env.COOKIE_SECURE = 'false'
+    process.env.ADMIN_USERNAME = adminLogin.username
+    process.env.ADMIN_PASSWORD = adminLogin.password
     process.env.TASK_SCHEDULER_ENABLED = 'false'
     database = await import('../server/db.js')
     application = await import('../server/index.js')
@@ -58,11 +64,52 @@ describe('多账号会话与多接水口 HTTP 流程', () => {
     database.db.close()
     rmSync(directory, { recursive: true, force: true })
   })
+  it('登录后台、刷新和退出后保留双账号、选中账号与独立的用户会话', async () => {
+    const jar = new CookieJar()
+    const send = (path: string, body?: unknown, id?: number) => request(path, body, id, jar)
+    for (const phone of ['13800000001', '13800000002']) {
+      expect((await send('/auth/login', { phone, code: 'life798' })).status).toBe(200)
+    }
+    expect((await send('/auth/switch', { accountId: a })).data.account.id).toBe(a)
+    const original = jar.getCookieStringSync(base + '/api/auth/me')
+    expect((await send('/admin/accounts')).status).toBe(401)
+    expect((await send('/auth/admin', adminLogin)).status).toBe(200)
+    expect((await send('/auth/me')).data).toMatchObject({ role: 'user', account: { id: a } })
+    expect(jar.getCookieStringSync(base + '/api/auth/me')).toBe(original)
+    expect((await send('/admin/me')).data.role).toBe('admin')
+    expect((await send('/admin/accounts')).status).toBe(200)
+    expect((await send('/dashboard', undefined, b)).data.account.id).toBe(b)
+    expect((await send('/admin/logout', {})).status).toBe(200)
+    expect((await send('/admin/accounts')).status).toBe(401)
+    expect(database.db.prepare("SELECT COUNT(*) n FROM sessions WHERE role='admin'").get()).toEqual({ n: 0 })
+    const me = (await send('/auth/me')).data
+    expect(me.account.id).toBe(a)
+    expect(me.accounts.map((item: any) => item.id).sort()).toEqual([a, b])
+    expect((await send('/auth/switch', { accountId: b })).data.account.id).toBe(b)
+    expect((await send('/auth/logout', { scope: 'all' })).status).toBe(200)
+  })
+  it('后台超时、重复退出不注销用户，清空用户登录也不注销后台', async () => {
+    const jar = new CookieJar()
+    const send = (path: string, body?: unknown) => request(path, body, undefined, jar)
+    expect((await send('/auth/admin', adminLogin)).status).toBe(200)
+    expect((await send('/auth/me')).status).toBe(401)
+    expect((await send('/auth/login', { phone: '13800000001', code: 'life798' })).status).toBe(200)
+    expect((await send('/admin/me')).status).toBe(200)
+    database.db.prepare("UPDATE sessions SET created_at=? WHERE role='admin'").run(Date.now() - 13 * 3600000)
+    expect((await send('/admin/me')).status).toBe(401)
+    expect((await send('/admin/logout', {})).status).toBe(200)
+    expect((await send('/auth/me')).data.account.id).toBe(a)
+    expect((await send('/auth/admin', adminLogin)).status).toBe(200)
+    expect((await send('/auth/logout', { scope: 'all' })).status).toBe(200)
+    expect((await send('/auth/me')).status).toBe(401)
+    expect((await send('/admin/accounts')).status).toBe(200)
+    expect((await send('/admin/logout', {})).status).toBe(200)
+  })
   it('追加登录保留旧账号并且按请求账号读取积分和钱包', async () => {
     expect((await login('13800000001')).status).toBe(200)
-    const originalCookie = cookie
+    const originalCookie = browser.getCookieStringSync(base)
     const second = await login('13800000002')
-    expect(cookie).toBe(originalCookie)
+    expect(browser.getCookieStringSync(base)).toBe(originalCookie)
     expect(second.data.accounts.map((item: any) => item.id).sort()).toEqual([a, b])
     expect((await request('/dashboard', undefined, a)).data.account).toMatchObject({ id: a, availableScore: 100, walletBalance: 1 })
     expect((await request('/dashboard', undefined, b)).data.account).toMatchObject({ id: b, availableScore: 200, walletBalance: 2 })

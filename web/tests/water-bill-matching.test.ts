@@ -23,6 +23,14 @@ describe('多接水口和连续接水账单归属', () => {
     const sessions = [session(1, 'hot', start, start + 20000), session(2, 'hot', start + 22000, start + 40000)]
     expect(waterBillOwner(sessions, { id: 'late', deviceId: 'hot', createdAt: null, completedAt: start + 50000 })).toBeNull()
   })
+  it('同设备连续取水的时间窗口重叠时按已确认的支付通道区分账单', () => {
+    const sessions = [session(1, 'hot', start, start + 20000), session(2, 'hot', start + 22000, start + 40000)]
+    for (const row of sessions) row.result = JSON.stringify({ ...JSON.parse(row.result), paymentType: row.id === 1 ? 91 : 21 })
+    const bill = { id: 'late', deviceId: 'hot', createdAt: null, completedAt: start + 50000 }
+    expect(waterBillOwner(sessions, { ...bill, paymentType: 91 })).toBe(1)
+    expect(waterBillOwner(sessions, { ...bill, paymentType: 21 })).toBe(2)
+    expect(waterBillOwner(sessions, bill)).toBeNull()
+  })
   it('单笔旧格式账单仍可正常归属，已匹配账单不被重新分配', () => {
     const first = session(1, 'hot', start, start + 20000)
     expect(waterBillOwner([first], { id: 'legacy', deviceId: '', createdAt: null, completedAt: start + 25000 })).toBe(1)

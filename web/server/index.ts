@@ -4,12 +4,13 @@ import cookieParser from 'cookie-parser'
 import compression from 'compression'
 import helmet from 'helmet'
 import { existsSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import { acknowledgeScoreExchangeReminder, accountSecret, allAccounts, db, getAccountById, getAccountByPhone, INITIAL_ACCESS_CODE, maskPhone, publicAccount, refreshScoreExchangeReminder, seedDemo, setLoginValidity, upsertAccount } from './db.js'
 import { credentialGeneration, hashAccessCode, newToken, safeEqual, sessionTokenHash, verifyAccessCode } from './crypto.js'
-import { collectDevices, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, upstream } from './upstream.js'
+import { captchaKey, collectDevices, loginVersion, normalizeDeviceId, normalizeLoginResponse, parseDeviceStatus, upstream, UpstreamLoginError, walletAllowsAlipay, type WaterPayment } from './upstream.js'
 import { parseBillDetail, parseBillList, parseDeviceInput, resolveQrPayload } from './upstream-data.js'
 import { activeTaskIds, forceStopTask, getTaskSchedule, requestTaskPause, runAllTasks, runTasks, startScheduler, taskRunAccount, updateTaskSchedule } from './tasks.js'
 import { assertProductionSecurity, clearLoginFailures, isStrongAccessCode, recordLoginFailure, recordSmsSend, rejectIfCoolingDown, rejectIfSmsLimited } from './security.js'
@@ -18,8 +19,8 @@ import { attachBrowserAccount, browserAccounts, detachBrowserAccount, resolveBro
 import { confirmScoreExchangeTarget, resolveScoreExchangeTarget, ScoreExchangeTargetError, type ScoreExchangeTarget } from './score-exchange-target.js'
 
 export const app = express()
+const webVersion: string = createRequire(import.meta.url)('../package.json').version
 const port = Number(process.env.PORT || 3103)
-const sevenDays = 7 * 86400000
 const isProd = process.env.NODE_ENV === 'production'
 const origin = process.env.PUBLIC_ORIGIN
 const adminUsername = process.env.ADMIN_USERNAME || 'admin'
@@ -57,7 +58,8 @@ app.use(compression())
 app.use(express.json({ limit: '1mb' }))
 app.use(cookieParser())
 app.use((req, res, next) => {
-  res.setHeader('Cache-Control', req.path.startsWith('/api/') ? 'no-store' : 'public, max-age=3600')
+  // Always revalidate the entry page after an upgrade; its JS filenames change.
+  res.setHeader('Cache-Control', req.path.startsWith('/api/') ? 'no-store' : req.path.startsWith('/assets/') ? 'public, max-age=3600' : 'no-cache')
   if (origin && req.headers.origin && req.headers.origin !== origin) return res.status(403).json({ error: '来源不受信任' })
   next()
 })
@@ -65,40 +67,46 @@ app.use((req, res, next) => {
 type AuthRequest = Request & { auth?: { role: 'user' | 'admin'; accountId: number | null; token: string; authorizationExpired: boolean; mustChangeAccessCode: boolean } }
 const adminSessionLifetime = 12 * 60 * 60_000
 const adminGeneration = () => credentialGeneration('admin', `${adminUsername}\0${process.env.ADMIN_PASSWORD || ''}`)
+const cookieOptions = { httpOnly: true, secure: secureCookie, sameSite: 'lax' as const }
+const adminCookie = 'life798_admin_session'
+const adminCookieOptions = { ...cookieOptions, path: '/api/admin' }
+const userCookieOptions = { ...cookieOptions, path: '/', maxAge: userSessionLifetime }
+
+// Browsers can send both cookies to /api/admin. Never infer the intended role
+// from cookie order or fall back to a different role when one session expires.
+function admin(req: AuthRequest, res: Response, next: NextFunction) {
+  const token = sessionTokenHash(String(req.cookies[adminCookie] || ''))
+  const now = Date.now()
+  const row = db.prepare("SELECT credential_generation,created_at,expires_at FROM sessions WHERE token=? AND role='admin'").get(token) as
+    { credential_generation: string; created_at: number; expires_at: number } | undefined
+  if (!row || row.expires_at <= now || now - row.created_at >= adminSessionLifetime || row.credential_generation !== adminGeneration()) {
+    if (row) db.prepare("DELETE FROM sessions WHERE token=? AND role='admin'").run(token)
+    return res.status(401).json({ error: '请重新登录管理后台' })
+  }
+  req.auth = { role: 'admin', accountId: null, token, authorizationExpired: false, mustChangeAccessCode: false }
+  next()
+}
 
 function session(req: AuthRequest, res: Response, next: NextFunction) {
   const rawToken = String(req.cookies.life798_session || '')
   const token = sessionTokenHash(rawToken)
   const now = Date.now()
-  const row = db.prepare('SELECT * FROM sessions WHERE token=? AND expires_at>?').get(token, now) as any
+  const row = db.prepare("SELECT last_seen_at FROM sessions WHERE token=? AND role='user' AND expires_at>?").get(token, now) as { last_seen_at: number } | undefined
   if (!row) return res.status(401).json({ error: '登录已失效，请重新登录' })
-  let authorizationExpired = false
-  let mustChangeAccessCode = false
-  let accountId: number | null = null
-  if (row.role === 'user') {
-    const header = req.get('X-Account-Id')
-    if (header !== undefined && (!/^\d+$/.test(header) || !Number.isSafeInteger(Number(header)) || Number(header) <= 0)) return res.status(400).json({ error: '账号标识无效' })
-    const account = resolveBrowserAccount(token, header === undefined ? undefined : Number(header), now)
-    // Never fall back to a different account for an explicitly scoped request.
-    if (!account) return res.status(401).json({ error: '该账号登录已失效，请重新登录', code: 'ACCOUNT_SESSION_EXPIRED' })
-    accountId = account.id
-    authorizationExpired = account.authorizationExpired
-    mustChangeAccessCode = !!account.mustChangeAccessCode
-    db.prepare('UPDATE session_accounts SET expires_at=?,last_seen_at=? WHERE session_token=? AND account_id=? AND last_seen_at<=?')
-      .run(now + userSessionLifetime, now, token, accountId, now - 5 * 60_000)
-  } else if (row.credential_generation !== adminGeneration() || now - Number(row.created_at) >= adminSessionLifetime) {
-    db.prepare('DELETE FROM sessions WHERE token=?').run(token)
-    res.clearCookie('life798_session', { path: '/' })
-    return res.status(401).json({ error: '管理员登录已失效，请重新登录' })
-  }
-  if (row.role === 'user' && now - Number(row.last_seen_at || 0) >= 5 * 60_000) {
+  const header = req.get('X-Account-Id')
+  if (header !== undefined && (!/^\d+$/.test(header) || !Number.isSafeInteger(Number(header)) || Number(header) <= 0)) return res.status(400).json({ error: '账号标识无效' })
+  const account = resolveBrowserAccount(token, header === undefined ? undefined : Number(header), now)
+  // Never fall back to a different account for an explicitly scoped request.
+  if (!account) return res.status(401).json({ error: '该账号登录已失效，请重新登录', code: 'ACCOUNT_SESSION_EXPIRED' })
+  db.prepare('UPDATE session_accounts SET expires_at=?,last_seen_at=? WHERE session_token=? AND account_id=? AND last_seen_at<=?')
+    .run(now + userSessionLifetime, now, token, account.id, now - 5 * 60_000)
+  if (now - row.last_seen_at >= 5 * 60_000) {
     db.prepare('UPDATE sessions SET expires_at=?,last_seen_at=? WHERE token=?').run(now + userSessionLifetime, now, token)
-    res.cookie('life798_session', rawToken, { httpOnly: true, secure: secureCookie, sameSite: 'lax', maxAge: userSessionLifetime, path: '/' })
+    res.cookie('life798_session', rawToken, userCookieOptions)
   }
-  req.auth = { role: row.role, accountId, token, authorizationExpired, mustChangeAccessCode }
+  req.auth = { role: 'user', accountId: account.id, token, authorizationExpired: account.authorizationExpired, mustChangeAccessCode: !!account.mustChangeAccessCode }
   next()
 }
-const admin = (req: AuthRequest, res: Response, next: NextFunction) => session(req, res, () => req.auth?.role === 'admin' ? next() : res.status(403).json({ error: '需要管理员权限' }))
 const user = (req: AuthRequest, res: Response, next: NextFunction) => session(req, res, () => req.auth?.accountId
   ? req.auth.authorizationExpired ? res.status(403).json({ error: '账号授权已到期：只能停止当前取水，请联系管理员续期' }) : next()
   : res.status(403).json({ error: '需要用户账号' }))
@@ -154,7 +162,7 @@ const shanghaiStartOfDay = (now = Date.now()) => {
   return Date.parse(`${parts.year}-${parts.month}-${parts.day}T00:00:00+08:00`)
 }
 
-app.get('/api/health', (_req, res) => res.json({ ok: true, demo: upstream.demo, scheduler: getTaskSchedule(), now: Date.now() }))
+app.get('/api/health', (_req, res) => res.json({ ok: true, webVersion, loginVersion: upstream.demo ? null : loginVersion, demo: upstream.demo, scheduler: getTaskSchedule(), now: Date.now() }))
 app.post('/api/auth/login', asyncRoute((req, res) => {
   const body = z.object({ phone: phoneSchema, code: z.string().min(1).max(128) }).parse(req.body)
   if (rejectIfCoolingDown('user-login', req, res, body.phone)) return
@@ -170,7 +178,7 @@ app.post('/api/auth/login', asyncRoute((req, res) => {
   if (account.auth_until <= Date.now()) return res.status(403).json({ error: '账号授权已到期，请联系管理员续期' })
   if (!upstream.demo && !account.user_token && !account.app_token) return res.status(403).json({ error: '该账号尚未完成后台登录验证，请联系管理员' })
   clearLoginFailures('user-login', req, body.phone)
-  const now = Date.now(), expires = now + sevenDays
+  const now = Date.now(), expires = now + userSessionLifetime
   const existingToken = String(req.cookies.life798_session || '')
   const existingHash = sessionTokenHash(existingToken)
   const existing = db.prepare("SELECT token FROM sessions WHERE token=? AND role='user' AND expires_at>?").get(existingHash, now)
@@ -180,7 +188,7 @@ app.post('/api/auth/login', asyncRoute((req, res) => {
     if (!existing) db.prepare(`INSERT INTO sessions(token,role,credential_generation,expires_at,created_at,last_seen_at) VALUES(?,'user','multi-account-v1',?,?,?)`).run(hashedToken, expires, now, now)
     attachBrowserAccount(hashedToken, account.id, now)
   })()
-  res.cookie('life798_session', token, { httpOnly: true, secure: secureCookie, sameSite: 'lax', maxAge: sevenDays, path: '/' })
+  res.cookie('life798_session', token, userCookieOptions)
   return res.json({ account: publicAccount(account), accounts: browserAccounts(hashedToken), expiresAt: expires })
 }))
 app.post('/api/auth/admin', asyncRoute((req, res) => {
@@ -199,13 +207,19 @@ app.post('/api/auth/admin', asyncRoute((req, res) => {
   }
   clearLoginFailures('admin-login', req, body.username)
   const token = newToken(), now = Date.now(), expires = now + adminSessionLifetime
-  db.prepare(`DELETE FROM sessions WHERE expires_at<=? OR (role='admin' AND token IN (SELECT token FROM sessions WHERE role='admin' ORDER BY last_seen_at DESC LIMIT -1 OFFSET 0))`).run(now)
+  db.prepare("DELETE FROM sessions WHERE expires_at<=? OR role='admin'").run(now)
   db.prepare(`INSERT INTO sessions(token,account_id,role,credential_generation,expires_at,created_at,last_seen_at) VALUES(?,?,?,?,?,?,?)`).run(sessionTokenHash(token), null, 'admin', adminGeneration(), expires, now, now)
-  res.cookie('life798_session', token, { httpOnly: true, secure: secureCookie, sameSite: 'lax', maxAge: adminSessionLifetime, path: '/' })
+  res.cookie(adminCookie, token, { ...adminCookieOptions, maxAge: adminSessionLifetime })
   return res.json({ role: 'admin', expiresAt: expires })
 }))
+app.get('/api/admin/me', admin, (_req, res) => res.json({ role: 'admin' }))
+app.post('/api/admin/logout', (req, res) => {
+  const token = sessionTokenHash(String(req.cookies[adminCookie] || ''))
+  db.prepare("DELETE FROM sessions WHERE token=? AND role='admin'").run(token)
+  res.clearCookie(adminCookie, adminCookieOptions)
+  res.json({ ok: true })
+})
 app.get('/api/auth/me', session, asyncRoute((req, res) => {
-  if (req.auth!.role === 'admin') return res.json({ role: 'admin' })
   const row = getAccountById(req.auth!.accountId!)
   if (!row || !row.enabled) return res.status(403).json({ error: '账号授权不可用' })
   return res.json({ role: 'user', account: publicAccount(row), accounts: browserAccounts(req.auth!.token), authorizationExpired: row.auth_until <= Date.now() })
@@ -217,10 +231,13 @@ app.post('/api/auth/switch', userAllowExpired, asyncRoute((req, res) => {
   if (!account) return res.status(403).json({ error: '请先登录这个账号后再切换' })
   const now = Date.now()
   db.prepare('UPDATE sessions SET active_account_id=? WHERE token=?').run(account.id, req.auth!.token)
-  db.prepare('UPDATE session_accounts SET expires_at=?,last_seen_at=? WHERE session_token=? AND account_id=?').run(now + sevenDays, now, req.auth!.token, account.id)
+  db.prepare('UPDATE session_accounts SET expires_at=?,last_seen_at=? WHERE session_token=? AND account_id=?').run(now + userSessionLifetime, now, req.auth!.token, account.id)
   return res.json({ account, accounts: browserAccounts(req.auth!.token) })
 }))
 app.post('/api/auth/logout', asyncRoute((req, res) => {
+  // Cached pre-upgrade admin pages send an empty POST here. A 307 preserves
+  // the method and lets the browser attach the path-scoped admin cookie.
+  if (!Object.keys(req.body ?? {}).length && !req.get('X-Account-Id')) return res.redirect(307, '/api/admin/logout')
   const token = sessionTokenHash(String(req.cookies.life798_session || ''))
   const row = db.prepare('SELECT role FROM sessions WHERE token=?').get(token) as { role: string } | undefined
   const body = z.object({ scope: z.enum(['current', 'all']).default('current'), accountId: z.number().int().positive().optional() }).parse(req.body || {})
@@ -230,18 +247,35 @@ app.post('/api/auth/logout', asyncRoute((req, res) => {
     const remaining = account ? detachBrowserAccount(token, account.id) : null
     if (remaining) return res.json({ ok: true, account: remaining, accounts: browserAccounts(token) })
   }
-  db.prepare('DELETE FROM sessions WHERE token=?').run(token)
+  db.prepare("DELETE FROM sessions WHERE token=? AND role='user'").run(token)
   res.clearCookie('life798_session', { path: '/' })
   return res.json({ ok: true, account: null, accounts: [] })
 }))
+
+async function loginCaptcha() {
+  const key = captchaKey()
+  const image = await upstream.captcha(key)
+  return { key, image: `data:${image.mime};base64,${image.bytes.toString('base64')}`, loginVersion: upstream.demo ? null : loginVersion }
+}
+
+async function sendChallenge(challengeId: string, phone: string, graphCode: string, key: string) {
+  let sent = false
+  try {
+    const response = await upstream.sendSms(phone, graphCode, key)
+    sent = response?.code === 0
+    return response
+  } finally {
+    // Failed requests still count against the cooldown, but cannot be verified.
+    if (!sent) db.prepare('UPDATE sms_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL').run(Date.now(), challengeId)
+  }
+}
 
 app.get('/api/account/captcha', session, asyncRoute(async (req, res) => {
   if (req.auth!.role !== 'user' || !req.auth!.accountId) return res.status(403).json({ error: '需要用户账号' })
   const account = getAccountById(req.auth!.accountId)
   if (!account?.enabled || !account.must_change_access_code) return res.status(400).json({ error: '当前账号不需要首次安全验证' })
   if (account.auth_until <= Date.now()) return res.status(403).json({ error: '账号授权已到期，请联系管理员续期后重新登录' })
-  const key = randomBytes(8).toString('hex'), image = await upstream.captcha(key)
-  return res.json({ key, image: `data:${image.mime};base64,${image.bytes.toString('base64')}` })
+  return res.json(await loginCaptcha())
 }))
 
 app.post('/api/account/access-code/sms', session, asyncRoute(async (req, res) => {
@@ -268,11 +302,8 @@ app.post('/api/account/access-code/sms', session, asyncRoute(async (req, res) =>
     db.prepare('INSERT INTO sms_challenges(id,admin_session,phone,platform,key_value,expires_at,created_at) VALUES(?,?,?,?,?,?,?)').run(challengeId, req.auth!.token, account.phone, 'activation', body.key, now + 10 * 60_000, now)
   })()
   recordSmsSend(req, account.phone, now)
-  const response = await upstream.sendSms(account.phone, body.graphCode, body.key, true)
-  if (Number(response?.code) !== 0) {
-    db.prepare('UPDATE sms_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL').run(Date.now(), challengeId)
-    return res.status(502).json({ error: response?.msg || '短信发送失败' })
-  }
+  const response = await sendChallenge(challengeId, account.phone, body.graphCode, body.key)
+  if (response?.code !== 0) return res.status(502).json({ error: response?.msg || '短信发送失败' })
   return res.json({ ok: true, challengeId, maskedPhone: maskPhone(account.phone), message: response?.msg || '短信已发送' })
 }))
 
@@ -316,10 +347,11 @@ app.post('/api/account/access-code', session, asyncRoute(async (req, res) => {
       try {
         response = await upstream.login(account.phone, body.smsCode, true)
       } catch (error) {
+        if (error instanceof UpstreamLoginError) throw error
         setLoginValidity(account.id, 'app', false)
         return res.status(502).json({ error: `短信验证结果不确定：${(error as Error).message}，请重新获取验证码`, code: 'ACTIVATION_RETRY_REQUIRED' })
       }
-      if (Number(response?.code) !== 0) return res.status(400).json({ error: response?.msg || '短信验证码不正确，请重新获取验证码', code: 'ACTIVATION_RETRY_REQUIRED' })
+      if (response?.code !== 0) return res.status(400).json({ error: response?.msg || '短信验证码不正确，请重新获取验证码', code: 'ACTIVATION_RETRY_REQUIRED' })
       const activation = normalizeLoginResponse(response)
       if (!activation.token) {
         setLoginValidity(account.id, 'app', false)
@@ -372,7 +404,10 @@ app.get('/api/dashboard', userAllowExpired, asyncRoute((req, res) => {
   const totals = (since: number) => db.prepare(`SELECT COALESCE(SUM(amount_yuan),0) amount,COALESCE(SUM(water_ml),0) water FROM ledger WHERE account_id=? AND kind='water' AND occurred_at>=?`).get(account.id, since) as any
   const runningSessions = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? AND status IN (${activeWaterStatuses}) ORDER BY started_at DESC,id DESC`).all(account.id) as WaterSessionRow[]
   const recentWater = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? ORDER BY started_at DESC,id DESC LIMIT 100`).all(account.id) as WaterSessionRow[]
-  const presentWater = (row: WaterSessionRow) => ({ ...row, result: readWaterResult(row), canRestart: row.status === 'reconciling' && !!readWaterResult(row).stopAcceptedAt && !readWaterResult(row).uncertainStart, canStop: row.status === 'running' || (row.status === 'reconciling' && !!readWaterResult(row).uncertainStart) })
+  const presentWater = (row: WaterSessionRow) => {
+    const result = readWaterResult(row)
+    return { ...row, result, canRestart: canRestartWater(row, result), canStop: row.status === 'running' || (row.status === 'reconciling' && !!result.uncertainStart) }
+  }
   const latestWater = db.prepare('SELECT * FROM water_sessions WHERE account_id=? ORDER BY started_at DESC LIMIT 1').get(account.id) as WaterSessionRow | undefined
   // 页面先拿本地快照；过期的远端资产在后台去重刷新，不阻塞移动端首屏。
   const lastAttempt = backgroundSyncAttemptAt.get(account.id) || 0
@@ -475,6 +510,16 @@ function mergeWaterResult(row: Pick<WaterSessionRow, 'result'>, value: Record<st
   return JSON.stringify({ ...readWaterResult(row), ...value })
 }
 
+function canRestartWater(row: WaterSessionRow, result = readWaterResult(row)) {
+  return row.status === 'reconciling' && !!result.stopAcceptedAt && !result.uncertainStart
+}
+
+function releaseStoppedOutlet(row: WaterSessionRow) {
+  const now = Date.now()
+  db.prepare(`UPDATE water_sessions SET status='settlement_pending',result=? WHERE id=? AND status='reconciling' AND result=?`)
+    .run(mergeWaterResult(row, { pendingSettlement: true, deviceReleasedAt: now, stoppedDetectedAt: now }), row.id, row.result)
+}
+
 export function reconcileWaterSession(sessionId: number) {
   const existing = waterReconciliations.get(sessionId)
   if (existing) return existing
@@ -497,6 +542,8 @@ async function reconcileWaterSessionOnce(sessionId: number) {
     let status: ReturnType<typeof parseDeviceStatus> = null
     if (row.status !== 'settlement_pending') {
       try { response = await upstream.deviceStatus(account, row.device_id) } catch { response = null }
+      // A stop or fast restart may have superseded this device snapshot.
+      if (!db.prepare('SELECT 1 FROM water_sessions WHERE id=? AND status=? AND result=?').get(row.id, row.status, row.result)) return null
       if (response?.code === -99) setLoginValidity(row.account_id, 'app', false)
       status = parseDeviceStatus(response)
       const age = Date.now() - row.started_at
@@ -519,7 +566,7 @@ async function reconcileWaterSessionOnce(sessionId: number) {
         // If the physical device remains busy after propagation time, expose a
         // retry instead of waiting forever while water may still be flowing.
         db.prepare(`UPDATE water_sessions SET status='running',result=? WHERE id=? AND status='reconciling'`).run(mergeWaterResult(row, { stopRecoveryAt: Date.now(), stopError: '停止指令已接受，但设备仍在运行，请再次停止' }), row.id)
-      } else if (status && !status.available && ((row.status === 'starting' && !!state.startAttemptedAt) || (row.status === 'reconciling' && state.uncertainStart))) {
+      } else if (status?.online && !status.disabled && !status.available && ((row.status === 'starting' && !!state.startAttemptedAt) || (row.status === 'reconciling' && state.uncertainStart))) {
         db.prepare(`UPDATE water_sessions SET status='running',result=? WHERE id=? AND status=?`).run(mergeWaterResult(row, { recoveredAt: Date.now(), uncertainStart: false, uncertainAvailableSince: null }), row.id, row.status)
       } else if (status?.available && age > 8_000 && ['running', 'stopping'].includes(row.status)) {
         db.prepare(`UPDATE water_sessions SET status='reconciling',result=? WHERE id=? AND status=?`).run(mergeWaterResult(row, { stoppedDetectedAt: Date.now() }), row.id, row.status)
@@ -537,8 +584,7 @@ async function reconcileWaterSessionOnce(sessionId: number) {
     }
 
     if (row.status === 'reconciling' && status?.available && !readWaterResult(row).uncertainStart) {
-      db.prepare(`UPDATE water_sessions SET status='settlement_pending',result=? WHERE id=? AND status='reconciling'`)
-        .run(mergeWaterResult(row, { pendingSettlement: true, deviceReleasedAt: Date.now(), stoppedDetectedAt: Date.now() }), row.id)
+      releaseStoppedOutlet(row)
       return null
     }
     // Bill polling must never delay confirmation of another outlet's stop.
@@ -552,7 +598,7 @@ async function reconcileWaterSessionOnce(sessionId: number) {
     }
     if (settlement) {
       const now = Date.now()
-      const changed = db.prepare(`UPDATE water_sessions SET status='finished',finished_at=?,result=? WHERE id=? AND status IN ('reconciling','settlement_pending')`).run(now, mergeWaterResult(row, settlement), row.id)
+      const changed = db.prepare(`UPDATE water_sessions SET status='finished',finished_at=?,result=? WHERE id=? AND status IN ('reconciling','settlement_pending')`).run(now, mergeWaterResult(row, { ...settlement, pendingSettlement: false }), row.id)
       if (changed.changes) {
         void syncAccountSnapshot(row.account_id).catch(() => {})
         return settlement
@@ -638,8 +684,26 @@ async function scanWaterSessions() {
   } finally { waterScanRunning = false }
 }
 
+async function checkWaterOutlet(account: ReturnType<typeof accountFor>, deviceId: string, restarting = false) {
+  const response = await upstream.deviceStatus(account, deviceId).catch(() => null)
+  if (response?.code === -99) {
+    setLoginValidity(account.id, 'app', false)
+    return { status: 409, message: '用水登录已过期，请联系管理员重新验证' }
+  }
+  if (response?.code !== 0) return { status: 502, message: response?.msg || '无法确认设备状态，请稍后重试' }
+  const status = parseDeviceStatus(response)
+  if (!status) return { status: 502, message: '设备状态响应不完整，已阻止本次启动' }
+  setLoginValidity(account.id, 'app', true)
+  if (!status.online) return { status: 409, message: '设备当前离线，请稍后重试' }
+  if (status.disabled) return { status: 409, message: '设备已被禁用，请联系设备管理方' }
+  if (!status.available) return { status: 409, message: restarting ? '接水口还没有停止，请等设备空闲后再接水' : '设备当前正在使用，不能接管或停止他人的取水作业' }
+  return null
+}
+
 app.post('/api/water/start', user, asyncRoute(async (req, res) => {
-  const deviceId = normalizeDeviceId(z.object({ deviceId: z.string() }).parse(req.body).deviceId), account = accountFor(req)
+  const body = z.object({ deviceId: z.string(), allowAlipayFallback: z.boolean().default(false) }).parse(req.body)
+  const deviceId = normalizeDeviceId(body.deviceId), account = accountFor(req)
+  if (body.allowAlipayFallback && !req.get('X-Account-Id')) return res.status(400).json({ error: '使用免密备选支付需明确当前账号' })
   if (!upstream.demo && !account.appToken) return res.status(409).json({ error: '用水登录未验证，请联系管理员重新验证' })
   if (tokenRefreshActive(account.id)) return res.status(409).json({ error: '账号正在更新登录状态，请稍后再启动取水' })
   if (activeTaskIds().has(account.id) || db.prepare("SELECT 1 FROM task_runs WHERE account_id=? AND status='running'").get(account.id)) return res.status(409).json({ error: '积分任务正在运行，请完成后再启动取水' })
@@ -649,8 +713,18 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
   const dailyLimit = Math.min(500, Math.max(1, Number.parseInt(process.env.WATER_DAILY_START_LIMIT || '50', 10) || 50))
   const actualStarts = Number((db.prepare(`SELECT COUNT(*) n FROM water_sessions WHERE account_id=? AND started_at>=? AND status IN ('running','stopping','reconciling','settlement_pending','finished')`).get(account.id, shanghaiStartOfDay()) as { n: number }).n)
   if (actualStarts >= dailyLimit) return res.status(429).json({ error: `今日取水次数已达到安全上限（${dailyLimit} 次），请联系管理员核查` })
-  const previousStop = db.prepare(`SELECT id FROM water_sessions WHERE account_id=? AND device_id=? AND status='reconciling'`).get(account.id, deviceId) as { id: number } | undefined
-  if (previousStop) await reconcileWaterSession(previousStop.id)
+  const previousStop = db.prepare(`SELECT * FROM water_sessions WHERE account_id=? AND device_id=? AND status='reconciling'`).get(account.id, deviceId) as WaterSessionRow | undefined
+  if (previousStop) {
+    if (!canRestartWater(previousStop)) return res.status(409).json({ error: '上一次取水状态尚未确认，请勿重复启动' })
+    // This click needs a fresh preflight, not an in-flight poll that may have
+    // sampled the outlet before it stopped. Never wait for the previous bill.
+    const unavailable = await checkWaterOutlet(account, deviceId, true)
+    if (unavailable) return res.status(unavailable.status).json({ error: unavailable.message })
+    releaseStoppedOutlet(previousStop)
+    if (db.prepare('SELECT 1 FROM water_sessions WHERE device_id=? AND id>?').get(deviceId, previousStop.id)) {
+      return res.status(409).json({ error: '这个接水口已有新一轮取水，请刷新设备状态' })
+    }
+  }
   // Status confirmation awaited above; recheck account-wide exclusions before reserving.
   if (activeTaskIds().has(account.id) || db.prepare("SELECT 1 FROM task_runs WHERE account_id=? AND status='running'").get(account.id)) return res.status(409).json({ error: '积分任务正在运行，请完成后再启动取水' })
   let sessionId: number
@@ -669,28 +743,21 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
     const device = db.prepare(`SELECT 1 FROM water_sessions WHERE device_id=? AND status IN (${activeWaterStatuses})`).get(deviceId)
     return res.status(409).json({ error: tokenRefresh ? '账号正在更新登录状态，请稍后再启动取水' : exchange ? '积分兑换正在处理或等待核验，请完成后再启动取水' : own ? '这个接水口正在启动或运行，请勿重复启动' : device ? '该设备正由其他账号控制，请稍后重试' : '暂时无法登记取水作业，请稍后重试' })
   }
+  let paymentType: WaterPayment = 91
+  let walletRejectionCode: number | undefined
   const fail = (status: number, message: string, details: Record<string, unknown> = {}) => {
-    db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='starting'`).run(Date.now(), JSON.stringify({ message, ...details }), sessionId)
-    return res.status(status).json({ error: message, ...(typeof details.code === 'number' ? { upstreamCode: details.code } : {}) })
+    db.prepare(`UPDATE water_sessions SET status='failed',finished_at=?,result=? WHERE id=? AND status='starting'`).run(Date.now(), JSON.stringify({ message, walletRejectionCode, ...details }), sessionId)
+    return res.status(status).json({ error: message, walletRejectionCode, ...(typeof details.code === 'number' ? { upstreamCode: details.code } : {}) })
   }
+  // Do not let the background scanner adopt a busy outlet between channels.
+  waterSessionLocks.add(sessionId)
   try {
-    const statusResponse = await upstream.deviceStatus(account, deviceId)
-    if (statusResponse?.code === -99) {
-      setLoginValidity(account.id, 'app', false)
-      return fail(409, '用水登录已过期，请联系管理员重新验证')
+    if (!previousStop) {
+      const unavailable = await checkWaterOutlet(account, deviceId)
+      if (unavailable) return fail(unavailable.status, unavailable.message)
     }
-    if (statusResponse?.code !== 0) return fail(502, statusResponse?.msg || '无法确认设备状态，请稍后重试')
-    const status = parseDeviceStatus(statusResponse)
-    if (!status) return fail(502, '设备状态响应不完整，已阻止本次启动')
-    setLoginValidity(account.id, 'app', true)
-    if (!status.online) return fail(409, '设备当前离线，请稍后重试')
-    if (status.disabled) return fail(409, '设备已被禁用，请联系设备管理方')
     const baseline = await captureBillBaseline(account)
     const baselineBillIds = baseline.ids, baselineCaptured = baseline.captured
-    db.prepare("UPDATE water_sessions SET result=? WHERE id=? AND status='starting'").run(JSON.stringify({ baselineBillIds, baselineCaptured }), sessionId)
-    if (!status.available) {
-      return fail(409, '设备当前正在使用，不能接管或停止他人的取水作业')
-    }
 
     // Points deduction is a product invariant. Re-assert it immediately before
     // every start so a stale upstream preference cannot silently charge cash.
@@ -703,45 +770,63 @@ app.post('/api/water/start', user, asyncRoute(async (req, res) => {
     // apply points to a device bill. Fail closed here: continuing after an
     // unconfirmed preference update could charge the wallet/cash unexpectedly.
     if (deduction?.code !== 0) return fail(502, deduction?.msg || '无法确认积分自动抵扣，已取消本次取水')
-    const paymentType = 91
-    const attemptedAt = Date.now()
-    const marked = db.prepare(`UPDATE water_sessions SET result=? WHERE id=? AND status='starting'`).run(JSON.stringify({ baselineBillIds, baselineCaptured, paymentType, startAttemptedAt: attemptedAt }), sessionId)
-    if (!marked.changes) return res.status(409).json({ error: '启动前检查状态已变化，未向设备发送启动请求，请刷新后重试' })
-    startAttempted = true
-    const response = await upstream.startWater(account, deviceId)
-    // An incomplete response does not establish rejection: the machine may
-    // already be running. Preserve the existing reconciliation path and lock.
-    if (typeof response?.code !== 'number' || !Number.isFinite(response.code)) throw new Error('钱包启动响应不完整，正在核验设备状态')
+    const preflight = { baselineBillIds, baselineCaptured, scoreDeductionConfirmed: true }
+    const mark = db.prepare("UPDATE water_sessions SET result=? WHERE id=? AND status='starting'")
+    let attemptedAt = 0
+    const attempt = async () => {
+      attemptedAt = Date.now()
+      // Persist the actual channel before dispatch, including for crash recovery.
+      const marker = { ...preflight, walletRejectionCode, paymentType, startAttemptedAt: attemptedAt }
+      if (!mark.run(JSON.stringify(marker), sessionId).changes) throw new Error('启动前检查状态已变化，请刷新后重试')
+      startAttempted = true
+      const response = await upstream.startWater(account, deviceId, paymentType)
+      if (!Number.isSafeInteger(response?.code)) throw new Error('启动响应不完整，正在核验设备状态')
+      return response
+    }
+    let response = await attempt()
+    if (body.allowAlipayFallback && walletAllowsAlipay(response.code, response.msg)) {
+      // A definite refusal invalidates the first marker. No in-flight start
+      // exists until we check the outlet again and record the second attempt.
+      startAttempted = false
+      walletRejectionCode = response.code
+      mark.run(JSON.stringify({ ...preflight, walletRejectionCode }), sessionId)
+      const nowUnavailable = await checkWaterOutlet(account, deviceId)
+      if (nowUnavailable) return fail(nowUnavailable.status, nowUnavailable.message)
+      if (account.auth_until <= Date.now()) return fail(403, '授权已到期，未尝试支付宝免密')
+      paymentType = 21
+      response = await attempt()
+    }
     if (response?.code === -99) {
       setLoginValidity(account.id, 'app', false)
-      return fail(409, '用水登录已过期，请联系管理员重新验证', { code: response?.code })
+      return fail(409, '用水登录已过期，请联系管理员重新验证', { code: response.code, paymentType })
     }
-    // Do not replace a wallet rejection with a second Alipay start/error.
-    // Keep the original reason so callers can distinguish insufficient funds
-    // from an upstream account/device restriction.
-    if (response.code !== 0) return fail(502, response.msg || '钱包取水未获上游接受，请确认可用积分、当前设备的钱包余额或账号状态', { code: response.code, paymentType })
-    const result = { baselineBillIds, baselineCaptured, paymentType, scoreDeductionConfirmed: true, startAttemptedAt: attemptedAt, startAcceptedAt: Date.now() }
+    if (response.code !== 0) {
+      const reason = paymentType === 21 ? `钱包未通过，支付宝免密启动失败：${response.msg || '请确认免密签约状态'}` : response.msg || '钱包取水未获上游接受，请确认可用积分、钱包余额或账号状态'
+      return fail(502, reason, { code: response.code, paymentType })
+    }
+    const result = { ...preflight, paymentType, walletRejectionCode, startAttemptedAt: attemptedAt, startAcceptedAt: Date.now() }
     const accepted = db.prepare(`UPDATE water_sessions SET status='running',result=? WHERE id=? AND status='starting'`).run(JSON.stringify(result), sessionId)
     if (!accepted.changes) return res.status(409).json({ error: '取水作业状态已经变化，请检查设备状态' })
-    return res.json({ ok: true, sessionId, paymentType, message: '设备已启动，积分自动抵扣已确认，使用钱包结算' })
+    return res.json({ ok: true, sessionId, paymentType, message: paymentType === 21 ? '钱包未通过，已使用支付宝免密启动，实际抵扣以账单为准' : '设备已启动，积分优先，使用钱包结算' })
   } catch (error) {
-    // Failures in preflight/status/preference calls happen before any device
-    // start request exists, so they are safe to release immediately. Treating
-    // them as an uncertain start would block this account indefinitely.
+    // Before dispatch, or after a definite wallet refusal, there is no
+    // outstanding start. Only uncertain device commands need reconciliation.
     if (!startAttempted) return fail(502, (error as Error).message || '启动前检查失败，请稍后重试')
     // 网络超时不等价于启动失败：若状态显示设备已运行则恢复会话；无法确认时
     // 保持 reconciling 锁，交给后台状态/账单轮询处理，避免重复启动盗刷。
     try {
       const status = parseDeviceStatus(await upstream.deviceStatus(account, deviceId))
-      if (status && !status.available) {
+      if (status?.online && !status.disabled && !status.available) {
         const current = db.prepare('SELECT result FROM water_sessions WHERE id=?').get(sessionId) as WaterSessionRow
         const recovered = db.prepare(`UPDATE water_sessions SET status='running',result=? WHERE id=? AND status='starting'`).run(mergeWaterResult(current, { message: (error as Error).message, recoveredAfterTimeout: true }), sessionId)
-        if (recovered.changes) return res.status(202).json({ ok: true, sessionId, message: '启动响应超时，但设备已进入运行状态' })
+        if (recovered.changes) return res.status(202).json({ ok: true, sessionId, paymentType, message: '启动响应超时，但设备已进入运行状态' })
       }
     } catch { /* 后台继续核验。 */ }
     const current = db.prepare('SELECT result FROM water_sessions WHERE id=?').get(sessionId) as WaterSessionRow
     db.prepare(`UPDATE water_sessions SET status='reconciling',result=? WHERE id=? AND status='starting'`).run(mergeWaterResult(current, { message: (error as Error).message, uncertainStart: true }), sessionId)
-    return res.status(202).json({ ok: true, sessionId, pending: true, message: '启动结果暂未确认，后台正在核验，请勿重复操作' })
+    return res.status(202).json({ ok: true, sessionId, paymentType, pending: true, message: '启动结果暂未确认，后台正在核验，请勿重复操作' })
+  } finally {
+    waterSessionLocks.delete(sessionId)
   }
 }))
 app.patch('/api/account/preferences', user, asyncRoute(async (req, res) => {
@@ -776,7 +861,7 @@ app.post('/api/water/stop', userAllowExpired, asyncRoute(async (req, res) => {
     let available = false
     try { available = !!parseDeviceStatus(await upstream.deviceStatus(account, running.device_id))?.available } catch { /* Allow a safe manual retry. */ }
     const current = db.prepare('SELECT result FROM water_sessions WHERE id=?').get(running.id) as WaterSessionRow
-    db.prepare(`UPDATE water_sessions SET status=?,result=? WHERE id=? AND status='stopping'`).run(available ? 'settlement_pending' : 'running', mergeWaterResult(current || running, { stopError: (error as Error).message, ...(available ? { stoppedDetectedAt: Date.now(), deviceReleasedAt: Date.now(), pendingSettlement: true } : {}) }), running.id)
+    db.prepare(`UPDATE water_sessions SET status=?,result=? WHERE id=? AND status='stopping'`).run(available ? 'settlement_pending' : 'running', mergeWaterResult(current || running, { stopError: (error as Error).message, ...(available ? { uncertainStart: false, stoppedDetectedAt: Date.now(), deviceReleasedAt: Date.now(), pendingSettlement: true } : {}) }), running.id)
     if (available) return res.status(202).json({ ok: true, sessionId: running.id, pendingSettlement: true, message: '设备已停止，可以再次接水' })
     return res.status(502).json({ error: '停止请求未确认，设备可能仍在运行，请再次点击停止' })
   }
@@ -797,7 +882,7 @@ app.post('/api/water/stop', userAllowExpired, asyncRoute(async (req, res) => {
     })()
     return res.json({ ok: true, sessionId: running.id, result })
   }
-  db.prepare(`UPDATE water_sessions SET status='reconciling',result=? WHERE id=? AND status='stopping'`).run(mergeWaterResult(running, { stopAcceptedAt: Date.now() }), running.id)
+  db.prepare(`UPDATE water_sessions SET status='reconciling',result=? WHERE id=? AND status='stopping'`).run(mergeWaterResult(running, { uncertainStart: false, stopAcceptedAt: Date.now() }), running.id)
   // Device-state confirmation is independent of slow bill and wallet requests.
   void reconcileWaterSession(running.id).catch(error => console.error('water stop confirmation failed', error))
   return res.status(202).json({ ok: true, sessionId: running.id, message: '停止指令已发送，账单会自动更新' })
@@ -994,6 +1079,11 @@ async function exchangeScoreForAccount(accountId: number, rawBody: unknown, res:
   let response: any
   try {
     response = await upstream.exchangeScore(account, target.merchantId, body.score)
+    // Only a definite upstream rejection may unlock a second irreversible write.
+    const code = response?.code
+    if (!Number.isSafeInteger(code) && !(typeof code === 'string' && /^-?\d+$/.test(code) && Number.isSafeInteger(Number(code)))) {
+      throw new Error('兑换响应缺少有效结果码')
+    }
   } catch (error) {
     db.prepare("UPDATE score_exchanges SET message=? WHERE id=? AND status='pending'").run(`上游结果不确定：${(error as Error).message}`, exchangeId)
     return res.status(502).json({ error: '兑换请求结果不确定，请联系管理员核对官方记录，勿重复兑换', code: 'EXCHANGE_REVIEW_REQUIRED', reviewAfter: submittedAt + 10 * 60_000 })
@@ -1070,7 +1160,7 @@ app.post('/api/admin/accounts/:id/water/release', admin, asyncRoute((req, res) =
   if (!changed.changes) return res.status(409).json({ error: '作业状态已经变化，请刷新后重试' })
   return res.json({ ok: true, message: '待核验作业已释放，原记录保留为人工核对' })
 }))
-app.get('/api/admin/captcha', admin, asyncRoute(async (_req, res) => { const key = randomBytes(8).toString('hex'), image = await upstream.captcha(key); res.json({ key, image: `data:${image.mime};base64,${image.bytes.toString('base64')}` }) }))
+app.get('/api/admin/captcha', admin, asyncRoute(async (_req, res) => res.json(await loginCaptcha())))
 app.post('/api/admin/sms', admin, asyncRoute(async (req, res) => {
   const body = z.object({ phone: phoneSchema, graphCode: z.string().min(1).max(16), key: z.string().min(8).max(128), platform: z.enum(['main', 'app']) }).parse(req.body)
   const hourlyCount = Number((db.prepare('SELECT COUNT(*) n FROM sms_challenges WHERE admin_session=? AND created_at>?').get(req.auth!.token, Date.now() - 60 * 60_000) as { n: number }).n)
@@ -1091,11 +1181,8 @@ app.post('/api/admin/sms', admin, asyncRoute(async (req, res) => {
   })()
   // Reserve the per-session/per-phone slot before awaiting upstream so two
   // concurrent requests cannot both pass the cooldown check and send SMS.
-  const response = await upstream.sendSms(body.phone, body.graphCode, body.key, body.platform === 'app')
-  if (response?.code !== 0) {
-    db.prepare('UPDATE sms_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL').run(Date.now(), challengeId)
-    return res.status(502).json({ error: response?.msg || '短信发送失败' })
-  }
+  const response = await sendChallenge(challengeId, body.phone, body.graphCode, body.key)
+  if (response?.code !== 0) return res.status(502).json({ error: response?.msg || '短信发送失败' })
   return res.json({ ok: true, platform: body.platform, challengeId, message: response?.msg || '短信已发送' })
 }))
 app.post('/api/admin/verify', admin, asyncRoute(async (req, res) => {
@@ -1115,6 +1202,7 @@ app.post('/api/admin/verify', admin, asyncRoute(async (req, res) => {
     try {
       response = await upstream.login(body.phone, body.smsCode, useApp)
     } catch (error) {
+      if (error instanceof UpstreamLoginError) throw error
       if (prior) setLoginValidity(prior.id, useApp ? 'app' : 'user', false)
       return res.status(502).json({ error: `${useApp ? '用水端' : '积分端'}登录结果不确定：${(error as Error).message}，请重新验证` })
     }
@@ -1193,14 +1281,18 @@ app.post('/api/admin/tasks/:id/retry', admin, (req, res) => {
 })
 app.get('/api/admin/task-settings', admin, (_req, res) => res.json(getTaskSchedule()))
 app.patch('/api/admin/task-settings', admin, (req, res) => {
-  const body = z.object({ cron: z.string().min(1).max(64), enabled: z.boolean() }).parse(req.body)
-  try { return res.json(updateTaskSchedule(body.cron, body.enabled)) }
+  const body = z.object({
+    cron: z.string().min(1).max(64),
+    enabled: z.boolean(),
+    intervalSeconds: z.number().int().min(5).max(300).optional()
+  }).parse(req.body)
+  try { return res.json(updateTaskSchedule(body.cron, body.enabled, body.intervalSeconds)) }
   catch (error) { return res.status(400).json({ error: (error as Error).message }) }
 })
 app.post('/api/admin/tasks/run-all', admin, (_req, res) => {
   try {
     const run = runAllTasks('manual')
-    void run.then(result => console.log(`manual task batch complete: eligible=${result.eligible} completed=${result.completed} failed=${result.failed}`))
+    void run.then(result => console.log(`manual task batch complete: eligible=${result.eligible} completed=${result.completed} partial=${result.partial} pending=${result.pending} failed=${result.failed}`))
       .catch(error => console.error('manual task batch failed', error))
     return res.status(202).json({ ok: true, message: '全部符合条件的账号已进入后台积分任务队列' })
   } catch (error) {
@@ -1224,6 +1316,10 @@ const client = resolve('dist/client')
 app.use('/api', (_req, res) => res.status(404).json({ error: '接口不存在' }))
 if (existsSync(client)) { app.use(express.static(client)); app.get('*splat', (_req, res) => res.sendFile(resolve(client, 'index.html'))) }
 app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (error instanceof UpstreamLoginError) {
+    res.status(error.code === 'UPSTREAM_LOGIN_LIMITED' ? 429 : 502).json({ code: error.code, error: error.message })
+    return
+  }
   const malformedJson = error?.type === 'entity.parse.failed'
   const message = error instanceof z.ZodError ? error.issues[0]?.message : malformedJson ? '请求 JSON 格式错误' : isProd ? '服务器内部错误' : error?.message
   const explicitStatus = Number(error?.status)
@@ -1244,7 +1340,7 @@ if (process.env.NODE_ENV !== 'test') {
   scanWaterSessions()
   const waterTimer = setInterval(scanWaterSessions, 5_000)
   waterTimer.unref()
-  const httpServer = app.listen(port, '0.0.0.0', () => console.log(`Life798 web listening on :${port}; task cron=${scheduler.expression}; scheduler=${scheduler.enabled ? 'enabled' : 'disabled'}; demo=${upstream.demo}`))
+  const httpServer = app.listen(port, '0.0.0.0', () => console.log(`Life798 web ${webVersion} listening on :${port}; login=${upstream.demo ? 'demo' : loginVersion}; task cron=${scheduler.expression}; scheduler=${scheduler.enabled ? 'enabled' : 'disabled'}; demo=${upstream.demo}`))
   let shuttingDown = false
   function shutdown(signal: string) {
     if (shuttingDown) return

@@ -126,18 +126,9 @@ export function assertProductionSecurity() {
   let gateway: URL
   try { gateway = new URL(process.env.API_GATEWAY || '') } catch { throw new Error('生产环境必须配置有效的 API_GATEWAY') }
   if (gateway.protocol !== 'https:') throw new Error('生产环境 API_GATEWAY 必须使用 HTTPS')
-  const protocol = process.env.UPSTREAM_PROTOCOL || 'latest'
-  if (!['latest', 'legacy-dual'].includes(protocol)) throw new Error('UPSTREAM_PROTOCOL 只能是 latest 或 legacy-dual')
-  if (!process.env.API_CID?.trim()) throw new Error('生产环境必须配置 API_CID')
-  if (protocol === 'latest') {
-    const salt = process.env.SIGN_SALT?.trim() || ''
-    if (!salt) throw new Error('latest 协议必须配置 SIGN_SALT')
-    if (salt === 'aslkdvcniu34h9tgufh278wv2') {
-      throw new Error('SIGN_SALT 是已失效的旧版值；请按 ilife798 v1.3.10 更新后再启动，避免所有签到和积分任务静默失败')
-    }
-  }
-  if (protocol === 'legacy-dual' && (!process.env.APP_SIGN_SALT?.trim() || !process.env.MINI_SIGN_SALT?.trim())) {
-    throw new Error('legacy-dual 协议必须分别配置 APP_SIGN_SALT 与 MINI_SIGN_SALT')
+  const protocol = process.env.UPSTREAM_PROTOCOL?.trim()
+  if (protocol && protocol !== 'latest') {
+    throw new Error('服务器仅支持 UPSTREAM_PROTOCOL=latest（3.1.11）；请更新部署配置')
   }
   if (!process.env.PUBLIC_ORIGIN?.startsWith('https://') || process.env.COOKIE_SECURE === 'false') {
     throw new Error('生产环境必须配置 HTTPS 的 PUBLIC_ORIGIN，并启用安全 Cookie')

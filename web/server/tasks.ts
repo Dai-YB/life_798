@@ -1,7 +1,7 @@
 import cron from 'node-cron'
 import { accountSecret, allAccounts, db, getAccountById, refreshScoreExchangeReminder, setLoginValidity, type AccountRow } from './db.js'
-import { shanghaiWeekday, upstream } from './upstream.js'
-import { mergedMissionList, type PlatformData } from './task-plan.js'
+import { availableScore, ScoreThrottleError, SSV_VIDEO_MISSION_ID, shanghaiWeekday, upstream } from './upstream.js'
+import { planMissions, type PlatformData } from './task-plan.js'
 import { ScoreGatePauseError, ScoreSubmissionGate } from './score-rate-gate.js'
 import { syncAccountSnapshot } from './sync.js'
 
@@ -30,23 +30,25 @@ function boundedSeconds(name: string, fallback: number, minimum: number, maximum
   return (Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, parsed)) : fallback) * 1000
 }
 
-const missionGapMs = boundedSeconds('SCORE_TASK_GAP_SECONDS', 60, 30, 300)
+const defaultIntervalSeconds = boundedSeconds('SCORE_TASK_GAP_SECONDS', 60, 5, 300) / 1000
 const rateLimitRetryMs = boundedMinutes('SCORE_RATE_LIMIT_RETRY_MINUTES', 10, 1, 60)
 const rateLimitFinalRetryMs = boundedMinutes('SCORE_RATE_LIMIT_FINAL_RETRY_MINUTES', 30, 5, 120)
 const accountCooldownMs = boundedMinutes('SCORE_ACCOUNT_COOLDOWN_MINUTES', 60, 15, 360)
 const taskDeadlineMs = boundedMinutes('SCORE_TASK_DEADLINE_MINUTES', 240, 60, 720)
 const maxAutomaticResumesPerDay = 2
 const scoreGate = new ScoreSubmissionGate({
-  minIntervalMs: upstream.demo ? 0 : missionGapMs,
+  minIntervalMs: upstream.demo ? 0 : defaultIntervalSeconds * 1000,
   rateLimitBackoffMs: upstream.demo ? [] : [rateLimitRetryMs, rateLimitFinalRetryMs]
 })
 
-export type TaskSchedule = { cron: string; enabled: boolean }
+export type TaskSchedule = { cron: string; enabled: boolean; intervalSeconds: number }
 export type TaskBatchResult = {
   source: TaskSource
   eligible: number
   completed: number
   failed: number
+  partial: number
+  pending: number
   startedAt: number
   finishedAt: number
 }
@@ -55,8 +57,14 @@ db.exec(`CREATE TABLE IF NOT EXISTS task_settings (
   id INTEGER PRIMARY KEY CHECK(id=1),
   cron TEXT NOT NULL,
   enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+  interval_seconds INTEGER NOT NULL DEFAULT ${defaultIntervalSeconds},
   updated_at INTEGER NOT NULL
 )`)
+
+const taskSettingsColumns = db.pragma('table_info(task_settings)') as Array<{ name: string }>
+if (!taskSettingsColumns.some(column => column.name === 'interval_seconds')) {
+  db.exec(`ALTER TABLE task_settings ADD COLUMN interval_seconds INTEGER NOT NULL DEFAULT ${defaultIntervalSeconds}`)
+}
 
 function validateTaskCron(expression: string) {
   const normalized = String(expression || '').trim().replace(/\s+/g, ' ')
@@ -75,16 +83,19 @@ function initialSchedule(): TaskSchedule {
   const expression = validateTaskCron(process.env.TASK_CRON || defaultTaskCron)
   const rawEnabled = String(process.env.TASK_SCHEDULER_ENABLED ?? 'true').trim().toLowerCase()
   if (!['true', 'false', '1', '0'].includes(rawEnabled)) throw new Error('TASK_SCHEDULER_ENABLED 必须为 true 或 false')
-  return { cron: expression, enabled: rawEnabled === 'true' || rawEnabled === '1' }
+  return { cron: expression, enabled: rawEnabled === 'true' || rawEnabled === '1', intervalSeconds: defaultIntervalSeconds }
 }
 
 function ensureTaskSettings() {
   if (db.prepare('SELECT 1 FROM task_settings WHERE id=1').get()) return
   const initial = initialSchedule()
-  db.prepare('INSERT INTO task_settings(id,cron,enabled,updated_at) VALUES(1,?,?,?)').run(initial.cron, Number(initial.enabled), Date.now())
+  db.prepare('INSERT INTO task_settings(id,cron,enabled,interval_seconds,updated_at) VALUES(1,?,?,?,?)')
+    .run(initial.cron, Number(initial.enabled), defaultIntervalSeconds, Date.now())
 }
 
 ensureTaskSettings()
+const persistedInterval = db.prepare('SELECT interval_seconds FROM task_settings WHERE id=1').get() as { interval_seconds: number } | undefined
+if (persistedInterval) scoreGate.setMinIntervalMs(upstream.demo ? 0 : Number(persistedInterval.interval_seconds) * 1000)
 
 async function sendWithAdaptiveRateLimit(
   send: () => Promise<any>,
@@ -102,6 +113,13 @@ async function sendWithAdaptiveRateLimit(
   }, initialDelayMs, signal)
 }
 
+function validateTaskInterval(seconds: number) {
+  if (!Number.isSafeInteger(seconds) || seconds < 5 || seconds > 300) {
+    throw new Error('积分任务间隔必须是 5 到 300 秒之间的整数')
+  }
+  return seconds
+}
+
 function dailyReward(data: any, signedMask: number, weekday: number) {
   const daily = data?.dailyRSP
   const todayBit = 1 << (weekday - 1)
@@ -114,12 +132,8 @@ function dailyReward(data: any, signedMask: number, weekday: number) {
   return { base: Math.max(0, Number(daily?.score || 5)), rewards }
 }
 
-function scoreValue(data: any): number | null {
-  const raw = data?.accScoreRsp?.validScore ?? data?.accScoreRsp?.score ?? data?.accScoreRsp?.totalScore
-    ?? data?.validScore ?? data?.score ?? data?.totalScore
-  if (raw === undefined || raw === null || raw === '') return null
-  const value = Number(raw)
-  return Number.isFinite(value) && value >= 0 ? value : null
+function checkReadThrottle(response: any) {
+  if (response?.code === -98) throw new ScoreThrottleError('读取任务时受到频控，暂不提交')
 }
 
 export function runTasks(accountId: number, source: TaskSource = 'manual') {
@@ -170,6 +184,8 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
   const logs: string[] = []
   const update = (progress: number, message: string, gained = 0) => db.prepare("UPDATE task_runs SET progress=?,message=?,gained=?,log=? WHERE id=? AND status='running'").run(progress, message, gained, JSON.stringify(logs), runId)
   let gained = 0
+  let accepted = 0, rejected = 0, skipped = 0, unresolved = 0
+  let writeUncertain = false
   let rateLimitedUntil = 0
   let rateLimitResumeCount = 0
   let pauseRequested = false
@@ -218,6 +234,7 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
     if (account.appToken || upstream.demo) {
       try {
         const rsp = await upstream.taskData(account, true, forceController.signal)
+        checkReadThrottle(rsp)
         if (rsp?.code === 0) {
           setLoginValidity(accountId, 'app', true)
           platforms.push({ useApp: true, label: '用水端', data: rsp.data })
@@ -225,12 +242,16 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
           setLoginValidity(accountId, 'app', false)
           logs.push('用水端：登录已过期')
         } else logs.push(`用水端：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
-      } catch (e) { logs.push(`用水端：${String((e as Error).message)}`) }
+      } catch (e) {
+        if (e instanceof ScoreThrottleError) throw e
+        logs.push(`用水端：${String((e as Error).message)}`)
+      }
     }
     stopBeforeFirstWrite()
     if (account.userToken || upstream.demo) {
       try {
         const rsp = await upstream.taskData(account, false, forceController.signal)
+        checkReadThrottle(rsp)
         if (rsp?.code === 0) {
           setLoginValidity(accountId, 'user', true)
           platforms.push({ useApp: false, label: '积分端', data: rsp.data })
@@ -238,42 +259,78 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
           setLoginValidity(accountId, 'user', false)
           logs.push('积分端：登录已过期')
         } else logs.push(`积分端：${rsp?.msg || `读取任务失败（${rsp?.code}）`}`)
-      } catch (e) { logs.push(`积分端：${String((e as Error).message)}`) }
+      } catch (e) {
+        if (e instanceof ScoreThrottleError) throw e
+        logs.push(`积分端：${String((e as Error).message)}`)
+      }
     }
     stopBeforeFirstWrite()
-    if (!platforms.length) throw new Error('两个登录端都无法读取任务，请重新验证')
-    const knownScores = platforms.map(platform => scoreValue(platform.data)).filter((value): value is number => value !== null)
-    const before = knownScores.length ? Math.max(...knownScores) : row.available_score
+    if (!platforms.length) throw new Error('没有可读取的任务列表，请查看各端错误')
+    const unavailable = (upstream.demo ? 2 : Number(!!account.appToken) + Number(!!account.userToken)) - platforms.length
+    const knownScores = new Set(platforms.map(platform => availableScore(platform.data)).filter(value => value !== null))
+    if (knownScores.size !== 1 || platforms.some(platform => availableScore(platform.data) === null)) {
+      const reason = knownScores.size > 1 ? '双端可用积分不一致' : '无法确认执行前的可用积分'
+      logs.push(`${reason}，未提交任务，等待核验`)
+      db.prepare("UPDATE task_runs SET status='pending',message=?,log=?,finished_at=? WHERE id=? AND status='running'")
+        .run(reason, JSON.stringify(logs), Date.now(), runId)
+      return db.prepare('SELECT * FROM task_runs WHERE id=?').get(runId)
+    }
+    const before = [...knownScores][0]
     const signedMask = platforms.reduce((mask, platform) => mask | Number(platform.data?.accScoreRsp?.daily?.week || 0), 0)
     const dailySource = platforms.find(platform => String(platform.data?.dailyRSP?.adId || '').trim())
     const daily = dailySource?.data?.dailyRSP
     const weekday = shanghaiWeekday()
-    const dailyAdId = String(daily?.adId || '')
+    const dailyAdId = String(daily?.adId || '').trim()
     const signedToday = platforms.some(platform => Number(platform.data?.__todayDone?.[dailyAdId] || 0) > 0)
-    if (dailySource && dailyAdId && !signedToday && (signedMask & (1 << (weekday - 1))) === 0 && row.last_sign_date !== shanghaiDay()) {
+    const dailyKnown = dailySource?.data?.__historyComplete === true || /^\d+$/.test(String(dailySource?.data?.accScoreRsp?.daily?.week))
+    if (dailyAdId === SSV_VIDEO_MISSION_ID) {
+      skipped++
+      logs.push('签到条目要求广告平台确认，已跳过')
+    } else if (dailySource && !signedToday && row.last_sign_date !== shanghaiDay() && !dailyKnown) {
+      unresolved++
+      logs.push('签到状态未知，暂不提交')
+    } else if (dailySource && dailyAdId && !signedToday && (signedMask & (1 << (weekday - 1))) === 0 && row.last_sign_date !== shanghaiDay()) {
       update(10, '正在签到', gained)
       const planned = dailyReward(dailySource.data, signedMask, weekday)
       const rsp = await sendWithAdaptiveRateLimit(
-        () => upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true, forceController.signal),
+        () => {
+          writeUncertain = true
+          return upstream.sendScore(account, dailyAdId, planned.base, dailySource.useApp, true, forceController.signal)
+        },
         logs,
         '每日签到',
         0,
         pauseController.signal
       )
-      if (rsp?.code === 0) {
+      if (!Number.isInteger(rsp?.code)) throw new Error('签到响应不完整')
+      writeUncertain = false
+      if (rsp.code === 0) {
+        accepted++
         const points = planned.base + planned.rewards.reduce((sum: number, reward: any) => sum + reward.score, 0)
         gained += points; logs.push(`每日签到请求成功，预计 +${points} 分，等待最终核验`)
         planned.rewards.forEach((reward: any) => logs.push(`连签奖励 +${reward.score} 分${reward.description ? `（${reward.description}）` : ''}`))
         db.prepare('UPDATE accounts SET last_sign_date=? WHERE id=?').run(shanghaiDay(), accountId)
       } else {
+        rejected++
         logs.push(`每日签到失败：${rsp?.msg || rsp?.code}`)
         if (rsp?.code === -99) markPlatformExpired(dailySource.useApp)
         if (rsp?.code === -98) enterAccountCooldown('每日签到')
       }
       if (isPauseRequested()) notePause()
-    } else if (dailySource) logs.push('每日签到：今日已完成')
+    } else if (dailySource) logs.push(signedToday || (signedMask & (1 << (weekday - 1))) ? '每日签到：今日已完成' : '每日签到：今日已有受理记录，不再提交')
     else logs.push('每日签到：当前任务列表未返回签到任务')
-    const work = rateLimitedUntil || pauseRequested ? [] : mergedMissionList(platforms)
+    const hasServerSideAdTask = platforms.some(platform =>
+      (Array.isArray(platform.data?.missions) ? platform.data.missions : [])
+        .some((mission: any) => String(mission?.refId || '').trim() === SSV_VIDEO_MISSION_ID)
+    )
+    if (hasServerSideAdTask) {
+      skipped++
+      logs.push(`视频任务 ${SSV_VIDEO_MISSION_ID} 需广告平台回调确认，已跳过，请在官方客户端完成`)
+    }
+    const plan = planMissions(platforms)
+    for (const [id, reason] of plan.deferred) logs.push(`任务 ${id}：${reason}，待核验`)
+    unresolved += plan.deferred.size
+    const work = rateLimitedUntil || pauseRequested ? [] : plan.work
     const totalRounds = work.reduce((sum, item) => sum + Math.max(0, item.total - item.completed), 0)
     let finishedRounds = 0
     missionLoop: for (let index = 0; index < work.length; index++) {
@@ -285,17 +342,20 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
         }
         if (expiredPlatforms.has(item.useApp)) break
         if (Date.now() >= deadline) throw new Error('任务执行已达到安全时限')
-        const label = `${item.platform} · ${item.name}（${round}/${item.total}）`
+        const label = `${item.platform} · ${item.name} [${item.refId}]（${round}/${item.total}）`
         update(15 + Math.round((finishedRounds / Math.max(1, totalRounds)) * 70), label, gained)
-        // v1.3.10 waits before every normal mission. Server deployments need a
-        // stricter global gate because multiple accounts share one egress IP.
+        // All score writes, including check-in and missions, share one dynamic
+        // global gate because every account leaves through the same server IP.
         let rsp: any
         try {
           rsp = await sendWithAdaptiveRateLimit(
-            () => upstream.sendScore(account, item.refId, item.score, item.useApp, false, forceController.signal),
+            () => {
+              writeUncertain = true
+              return upstream.sendScore(account, item.refId, item.score, item.useApp, false, forceController.signal)
+            },
             logs,
             label,
-            upstream.demo ? 0 : missionGapMs,
+            0,
             pauseController.signal
           )
         } catch (error) {
@@ -305,74 +365,85 @@ async function executeTasks(row: AccountRow, runId: number, pauseController: Abo
           }
           throw error
         }
+        if (!Number.isInteger(rsp?.code)) throw new Error(`${label}响应不完整`)
+        writeUncertain = false
         finishedRounds++
-        if (rsp?.code === 0) {
+        if (rsp.code === 0) {
+          accepted++
           gained += item.score
           logs.push(`${label}请求成功，预计 +${item.score} 分`)
         } else {
+          rejected++
           logs.push(`${label}失败：${rsp?.msg || rsp?.code}`)
           if (rsp?.code === -99) markPlatformExpired(item.useApp)
         }
         if (rsp?.code === -98) enterAccountCooldown(`${item.platform} · ${item.name}`)
         if (isPauseRequested()) notePause()
         if (rsp?.code === -98 || pauseRequested) break missionLoop
+        if (rsp.code !== 0) {
+          if (round < item.total) logs.push(`任务 ${item.refId} 已被拒绝，停止剩余 ${item.total - round} 轮`)
+          break
+        }
       }
     }
     let verified: number | null = upstream.demo ? before + gained : null
     if (!upstream.demo) {
       try {
         const score = await upstream.accountScore(account, forceController.signal)
-        if (score?.code === 0) verified = scoreValue(score?.data)
+        checkReadThrottle(score)
+        if (score?.code === 0) verified = availableScore(score.data)
         if (verified === null) logs.push(`积分核验暂不可用${score?.msg ? `：${score.msg}` : ''}`)
       } catch (error) {
+        if (error instanceof ScoreThrottleError) scoreGate.deferFor(rateLimitRetryMs)
         logs.push(`积分核验暂不可用：${String((error as Error).message)}`)
       }
     }
     const now = Date.now()
+    if (forceController.signal.aborted) throw new TaskPauseError()
     if (isPauseRequested()) notePause()
+    const delta = verified === null ? null : verified - before
+    const confirmed = delta === gained && accepted > 0 ? gained : 0
+    logs.push(`请求受理 ${accepted}，拒绝 ${rejected}，平台跳过 ${skipped} 项，进度待核验 ${unresolved} 项，读取失败 ${unavailable} 端`)
+    logs.push(`预计 +${gained} 分；可用积分 ${before} → ${verified ?? '未知'}，余额变化 ${delta ?? '未知'}`)
     if (verified !== null) {
-      const verifiedGained = Math.max(0, verified - before)
+      // Real daily totals come from the ledger, not a balance delta which may already be synced.
       const current = getAccountById(accountId)
-      const priorTodayGained = current?.last_score_sync && shanghaiDay(current.last_score_sync) === shanghaiDay(now) ? current.today_gained : 0
-      const todayGained = priorTodayGained + verifiedGained
-      db.prepare('UPDATE accounts SET available_score=?,today_gained=?,last_score_sync=?,updated_at=? WHERE id=?').run(verified, todayGained, now, now, accountId)
+      const prior = current?.last_score_sync && shanghaiDay(current.last_score_sync) === shanghaiDay(now) ? current.today_gained : 0
+      db.prepare('UPDATE accounts SET available_score=?,today_gained=?,last_score_sync=?,updated_at=? WHERE id=?').run(verified, upstream.demo ? prior + confirmed : prior, now, now, accountId)
       refreshScoreExchangeReminder(accountId, verified)
-      if (verifiedGained > 0 && upstream.demo) db.prepare(`INSERT OR IGNORE INTO ledger(account_id,external_id,kind,title,score_change,occurred_at,details) VALUES(?,?,?,?,?,?,?)`).run(accountId, `task-${runId}`, 'score', '每日积分任务（演示）', verifiedGained, now, JSON.stringify({ runId, demo: true }))
+      if (confirmed > 0 && upstream.demo) db.prepare(`INSERT OR IGNORE INTO ledger(account_id,external_id,kind,title,score_change,occurred_at,details) VALUES(?,?,?,?,?,?,?)`).run(accountId, `task-${runId}`, 'score', '每日积分任务（演示）', confirmed, now, JSON.stringify({ runId, demo: true }))
       if (!upstream.demo) {
-        try { await syncAccountSnapshot(accountId, { wallet: false, bills: false, scores: true }) }
+        try {
+          const snapshot = await syncAccountSnapshot(accountId, { wallet: false, bills: false, scores: true, force: true })
+          if (snapshot.errors.length) logs.push('部分积分流水同步失败，请稍后核对')
+        }
         catch (error) { logs.push(`积分流水同步待重试：${String((error as Error).message)}`) }
       }
-      logs.push(`已核验，本次增加 ${verifiedGained} 分`)
-      if (pauseRequested) {
-        db.prepare(`UPDATE task_runs SET status='paused',gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
-          .run(verifiedGained, '已安全暂停，已提交积分完成核验', JSON.stringify(logs), now, runId)
-      } else if (rateLimitedUntil > now) {
-        db.prepare(`UPDATE task_runs SET status='pending',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
-          .run(verifiedGained, '部分任务受频控，积分已核验，等待冷却后续跑', JSON.stringify(logs), now, runId)
-      } else {
-        db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
-        db.prepare(`UPDATE task_runs SET status='success',progress=100,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`).run(verifiedGained, '执行完成，积分已核验', JSON.stringify(logs), now, runId)
-      }
-    } else {
-      const current = getAccountById(accountId)
-      if (!current?.last_score_sync || shanghaiDay(current.last_score_sync) !== shanghaiDay(now)) {
-        db.prepare('UPDATE accounts SET today_gained=0,updated_at=? WHERE id=?').run(now, accountId)
-      }
-      const pendingMessage = pauseRequested
-        ? '已安全暂停；已提交结果核验待确认'
-        : rateLimitedUntil > now
-        ? '部分任务受频控，等待冷却后续跑；积分核验待确认'
-        : '执行完成，核验待确认'
-      logs.push(`${pendingMessage}${gained > 0 ? `；任务响应预计 +${gained} 分` : ''}`)
-      db.prepare(`UPDATE task_runs SET status=?,progress=?,gained=0,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
-        .run(pauseRequested ? 'paused' : 'pending', pauseRequested ? Math.min(99, Number((db.prepare('SELECT progress FROM task_runs WHERE id=?').get(runId) as { progress: number }).progress)) : 100, pendingMessage, JSON.stringify(logs), now, runId)
     }
+    if (forceController.signal.aborted) throw new TaskPauseError()
+    if (isPauseRequested()) notePause()
+    if (!pauseRequested && !rateLimitedUntil) db.prepare('DELETE FROM task_rate_cooldowns WHERE account_id=?').run(accountId)
+    const [status, message] = pauseRequested ? ['paused', '已安全暂停，请核对已提交结果']
+      : rateLimitedUntil ? ['pending', '受到频控，等待冷却']
+      : !accepted && rejected ? ['failed', '本轮提交全部被拒绝']
+      : delta === null || delta !== gained ? ['pending', '预计积分与余额变化尚未核对一致']
+      : !accepted && (unresolved || unavailable) ? ['pending', '任务进度不完整，暂不重复提交']
+      : rejected || unresolved || unavailable ? ['partial', '部分完成，请查看未完成原因']
+      : accepted ? ['success', '可执行任务完成，余额变化已核对']
+      : skipped ? ['skipped', '无其他可执行任务，视频需平台确认']
+      : ['success', '今日无待执行任务']
+    logs.push(message)
+    db.prepare(`UPDATE task_runs SET status=?,progress=CASE WHEN ?='paused' THEN progress ELSE 100 END,gained=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`)
+      .run(status, status, confirmed, message, JSON.stringify(logs), Date.now(), runId)
   } catch (error) {
     const paused = error instanceof TaskPauseError || error instanceof ScoreGatePauseError || isPauseRequested()
-    const message = paused ? '已安全暂停，可从最新进度重新执行' : (error as Error).message
+    const throttled = error instanceof ScoreThrottleError
+    if (throttled) scoreGate.deferFor(rateLimitRetryMs)
+    const pending = throttled || writeUncertain || accepted > 0
+    const message = paused ? '已安全暂停，可从最新进度重新执行' : (error as Error).message + (pending ? '；请先核验，勿重复提交' : '')
     if (paused) notePause()
     else logs.push(message)
-    db.prepare(`UPDATE task_runs SET status=?,message=?,log=?,finished_at=? WHERE id=? AND status='running'`).run(paused ? 'paused' : 'failed', message, JSON.stringify(logs), Date.now(), runId)
+    db.prepare(`UPDATE task_runs SET status=?,gained=0,message=?,log=?,finished_at=? WHERE id=? AND status='running'`).run(paused ? 'paused' : pending ? 'pending' : 'failed', message, JSON.stringify(logs), Date.now(), runId)
   } finally {
     if (activeControls.get(accountId)?.runId === runId) {
       activeControls.delete(accountId)
@@ -440,27 +511,35 @@ async function runScheduledAccounts(accounts: AccountRow[], concurrency: number,
   let cursor = 0
   let completed = 0
   let failed = 0
+  let partial = 0
+  let pending = 0
+  const count = (status?: string) => {
+    if (status === 'failed') failed++
+    else if (status === 'partial') partial++
+    else if (status === 'success' || status === 'skipped') completed++
+    else pending++
+  }
   const worker = async () => {
     while (cursor < accounts.length) {
       const account = accounts[cursor++]
       await waitForIdleTaskSlot()
       // A run the admin started, paused or stopped while this batch waited
       // already handled the account; re-running it would undo a pause.
-      if (db.prepare('SELECT 1 FROM task_runs WHERE account_id=? AND finished_at>=?').get(account.id, startedAt)) {
-        completed++
+      const prior = db.prepare('SELECT status FROM task_runs WHERE account_id=? AND finished_at>=? ORDER BY id DESC LIMIT 1').get(account.id, startedAt) as { status: string } | undefined
+      if (prior) {
+        count(prior.status)
         continue
       }
       try {
         const result = await runTasks(account.id, source) as { status?: string } | undefined
-        if (result?.status === 'failed') failed++
-        else completed++
+        count(result?.status)
       } catch {
         failed++ // 单个账号失败不阻断其他账号。
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, accounts.length) }, () => worker()))
-  return { completed, failed }
+  return { completed, failed, partial, pending }
 }
 
 /**
@@ -526,18 +605,24 @@ function runDeferredSchedule() {
 }
 
 export function getTaskSchedule(): TaskSchedule {
-  const row = db.prepare('SELECT cron,enabled FROM task_settings WHERE id=1').get() as { cron: string; enabled: number } | undefined
+  const row = db.prepare('SELECT cron,enabled,interval_seconds FROM task_settings WHERE id=1').get() as { cron: string; enabled: number; interval_seconds: number } | undefined
   if (!row) throw new Error('积分任务计划配置不存在')
-  return { cron: validateTaskCron(row.cron), enabled: !!row.enabled }
+  return {
+    cron: validateTaskCron(row.cron),
+    enabled: !!row.enabled,
+    intervalSeconds: validateTaskInterval(Number(row.interval_seconds))
+  }
 }
 
 /** 保存后立即重建计划；配置保存在 SQLite 中，容器重启后继续生效。 */
-export function updateTaskSchedule(expression: string, enabled: boolean): TaskSchedule {
+export function updateTaskSchedule(expression: string, enabled: boolean, intervalSeconds = getTaskSchedule().intervalSeconds): TaskSchedule {
   if (typeof enabled !== 'boolean') throw new Error('enabled 必须为布尔值')
   const normalized = validateTaskCron(expression)
-  db.prepare(`INSERT INTO task_settings(id,cron,enabled,updated_at) VALUES(1,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET cron=excluded.cron,enabled=excluded.enabled,updated_at=excluded.updated_at`)
-    .run(normalized, Number(enabled), Date.now())
+  const interval = validateTaskInterval(intervalSeconds)
+  db.prepare(`INSERT INTO task_settings(id,cron,enabled,interval_seconds,updated_at) VALUES(1,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET cron=excluded.cron,enabled=excluded.enabled,interval_seconds=excluded.interval_seconds,updated_at=excluded.updated_at`)
+    .run(normalized, Number(enabled), interval, Date.now())
+  scoreGate.setMinIntervalMs(upstream.demo ? 0 : interval * 1000)
   rebuildScheduler()
   return getTaskSchedule()
 }

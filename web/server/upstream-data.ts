@@ -270,7 +270,11 @@ export function parseBillDetail(response: unknown): BillDetail | null {
   const bill = data && isRecord(data.bill) ? data.bill : null
   if (!bill) return null
 
-  const payment = numberValue(bill.payment)
+  // A completed water bill may explicitly report zero (fully funded by
+  // points). A missing/invalid charge is not proof that nothing was paid.
+  const paid = optionalNumber(bill.payment)
+  if (numberValue(bill.cata) === 6 && [21, 91].includes(numberValue(bill.type)) && (paid === null || paid < 0)) return null
+  const payment = paid ?? 0
   const rawDiscount = numberValue(bill.discount)
   const ep = isRecord(bill.ep) ? bill.ep : null
   const rawPromo = isRecord(bill.promo) ? bill.promo : null
